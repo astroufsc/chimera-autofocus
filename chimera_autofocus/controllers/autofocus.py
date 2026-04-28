@@ -1,138 +1,122 @@
-from __future__ import division
-
-import copy
+import logging
 import ntpath
-import threading
+import os
+import time
+from math import sqrt
 
-from datetime import datetime
-import numpy as N
+import numpy as np
 import yaml
+
 from chimera.controllers.imageserver.imagerequest import ImageRequest
-from chimera.controllers.imageserver.util import getImageServer
+from chimera.controllers.imageserver.util import get_image_server
 from chimera.core.chimeraobject import ChimeraObject
 from chimera.core.constants import SYSTEM_CONFIG_DIRECTORY
-from chimera.core.exceptions import ChimeraException, ClassLoaderException, ProgramExecutionAborted
+from chimera.core.exceptions import ChimeraException, ClassLoaderException
 from chimera.core.lock import lock
 from chimera.interfaces.autofocus import Autofocus as IAutofocus
-from chimera.interfaces.autofocus import StarNotFoundException, FocusNotFoundException
+from chimera.interfaces.autofocus import FocusNotFoundException, StarNotFoundException
 from chimera.interfaces.focuser import InvalidFocusPositionException
 from chimera.util.image import Image, ImageUtil
-from chimera.util.output import red, green
+from chimera.util.output import green, red
 
-from scipy import stats
-from scipy.optimize import least_squares
-
-plot = True
 try:
-    import matplotlib
+    import matplotlib.pyplot as plt
 
-    matplotlib.use("Agg")
-    import pylab as P
+    plot = True
 except (ImportError, RuntimeError, ClassLoaderException):
     plot = False
 
-from math import sqrt
-import time
-import os
-import logging
 
-
-class FocusFit(object):
+class FocusFit:
     def __init__(self):
-
         # input
         self.temperature = None
         self.position = None
         self.fwhm = None
         self.minmax = None
-        self.filter = None
 
         # calculated
-        self.A = 0
-        self.B = 0
-        self.C = 0
+        self.a = 0
+        self.b = 0
+        self.c = 0
 
         self.fwhm_fit = None
         self.err = 1e20
 
-    best_focus = property(lambda self: (-self.B / (2 * self.A),
-                                        (-self.B ** 2 + 4 * self.A * self.C) / (4 * self.A)))
+    best_focus = property(
+        lambda self: (
+            -self.B / (2 * self.A),
+            (-(self.B**2) + 4 * self.A * self.C) / (4 * self.A),
+        )
+    )
 
     def plot(self, filename):
-
         global plot
 
         if plot:
-            P.figure(1)
-            P.clf()
-            P.plot(self.position, self.fwhm, "ro", label="data")
-            P.plot(self.position, self.fwhm_fit, "b--", label="fit")
-            P.plot([self.best_focus[0]], [self.best_focus[1]], "bD", label="best focus from fit")
+            plt.figure(1)
+            plt.plot(self.position, self.fwhm, "ro", label="data")
+            plt.plot(self.position, self.fwhm_fit, "b--", label="fit")
+            plt.plot(
+                [self.best_focus[0]],
+                [self.best_focus[1]],
+                "bD",
+                label="best focus from fit",
+            )
 
-            # if self.minmax:
-            #     P.ylim(*self.minmax)
+            if self.minmax:
+                plt.ylim(*self.minmax)
 
-            P.title("Focus @ %s" % datetime.utcnow().isoformat().split('.')[0])
-            P.xlabel("Focus position")
-            P.ylabel("FWHM (pixel)")
-            P.savefig(filename)
+            plt.title("Focus")
+            plt.xlabel("Focus position")
+            plt.ylabel("FWHM (pixel)")
+            plt.savefig(filename)
 
     def log(self, filename):
-
         log = open(filename, "w")
 
-        print >> log, "#", time.strftime("%c")
-        if self.filter:
-            print >> log, "# filter=%s" % self.filter
-        print >> log, "# A=%f B=%f C=%f" % tuple(self)
-        print >> log, "# best focus position: %.3f(FWHM %.3f)" % self.best_focus
+        print("#", time.strftime("%c"), file=log)
+        print("# A={:f} B={:f} C={:f}".format(*tuple(self)), file=log)
+        print(
+            "# best focus position: {:.3f}(FWHM {:.3f})".format(*self.best_focus),
+            file=log,
+        )
         if self.minmax:
-            print >> log, "# minmax filtering: %s" % str(self.minmax)
+            print(f"# minmax filtering: {str(self.minmax)}", file=log)
 
         if self.temperature:
-            print >> log, "# focuser temperature: %.3f" % self.temperature
+            print(f"# focuser temperature: {self.temperature:.3f}", file=log)
 
         for position, fwhm in zip(self.position, self.fwhm):
-            print >> log, position, fwhm
+            print(position, fwhm, file=log)
 
         log.close()
 
     def __iter__(self):
-        return (self.A, self.B, self.C).__iter__()
+        return (self.a, self.b, self.c).__iter__()
 
     def __cmp__(self, other):
         if isinstance(other, FocusFit):
-            return (self.err - other.err)
+            return self.err - other.err
         else:
-            return (self.err - other)
+            return self.err - other
 
     def __hash__(self):
-        return hash((self.A, self.B, self.C, self.err))
+        return hash((self.a, self.b, self.c, self.err))
 
-    def __nonzero__(self):
-        return (self.position != None) and (self.fwhm != None)
+    def __bool__(self):
+        return (self.position is not None) and (self.fwhm is not None)
 
     @staticmethod
-    def fit(position, fwhm, temperature=None, minmax=None, filter=None):
-
+    def fit(position, fwhm, temperature=None, minmax=None):
         if minmax and len(minmax) >= 2:
-            idxs = (fwhm > minmax[0]) & (fwhm < minmax[1])
+            idxs = (fwhm >= minmax[0]) & (fwhm <= minmax[1])
             position = position[idxs]
             fwhm = fwhm[idxs]
 
-        def residual(p, position, fwhm):
-            model = [p[0] * x ** 2 + p[1] * x + p[2] for x in position]
-            return N.array(fwhm) - N.array(model)
+        a, b, c = np.polyfit(position, fwhm, 2)
 
-        # Initial values from polyfit:
-        A, B, C = N.polyfit(position, fwhm, 2)
-
-        robust_fit = least_squares(residual, (A, B, C), args=(position, fwhm), loss='soft_l1', f_scale=0.5)
-        A, B, C = robust_fit.x
-        # if C < 2:
-        #     raise FocusNotFoundException("C = %3.2f. This is not an ideal parabola!" % C)
-
-        fwhm_fit = N.polyval([A, B, C], position)
+        fwhm_fit = np.polyval([a, b, c], position)
 
         err = sqrt(sum((fwhm_fit - fwhm) ** 2) / len(position))
 
@@ -141,9 +125,8 @@ class FocusFit(object):
         fit.fwhm = fwhm
         fit.temperature = temperature
         fit.minmax = minmax
-        fit.filter = filter
 
-        fit.A, fit.B, fit.C = A, B, C
+        fit.a, fit.b, fit.c = a, b, c
         fit.err = err
         fit.fwhm_fit = fwhm_fit
 
@@ -175,13 +158,11 @@ class Autofocus(ChimeraObject, IAutofocus):
 
     def __init__(self):
         ChimeraObject.__init__(self)
-        self._abort = threading.Event()
-        self._abort.clear()
 
-        self.imageRequest = None
+        self.image_request = None
         self.filter = None
 
-        self.currentRun = None
+        self.current_run = None
 
         self.best_fit = None
 
@@ -191,62 +172,58 @@ class Autofocus(ChimeraObject, IAutofocus):
 
         self._log_handler = None
 
-        self._start = 0
-        self._end = 0
+    def get_cam(self):
+        return self.get_proxy(self["camera"])
 
-    def getCam(self):
-        return self.getManager().getProxy(self["camera"])
+    def get_filter(self):
+        return self.get_proxy(self["filterwheel"])
 
-    def getFilter(self):
-        return self.getManager().getProxy(self["filterwheel"])
+    def get_focuser(self):
+        return self.get_proxy(self["focuser"])
 
-    def getFocuser(self):
-        return self.getManager().getProxy(self["focuser"])
+    def _get_id(self):
+        return "autofocus-{}".format(time.strftime("%Y%m%d-%H%M%S"))
 
-    def abort(self):
-        self._abort.set()
-        # cam = copy.copy(self.getCam())
-        # cam.abortExposure()
-
-    def _getID(self):
-        return "autofocus-%s" % time.strftime("%Y%m%d-%H%M%S")
-
-    def _openLogger(self):
-
+    def _open_logger(self):
         if self._log_handler:
-            self._closeLogger()
+            self._close_logger()
 
-        self._log_handler = logging.FileHandler(os.path.join(SYSTEM_CONFIG_DIRECTORY, self.currentRun, "autofocus.log"))
+        self._log_handler = logging.FileHandler(
+            os.path.join(SYSTEM_CONFIG_DIRECTORY, self.current_run, "autofocus.log")
+        )
         self._log_handler.setFormatter(logging.Formatter(fmt="%(message)s"))
         self._log_handler.setLevel(logging.DEBUG)
         self.log.addHandler(self._log_handler)
 
-    def _closeLogger(self):
+    def _close_logger(self):
         if self._log_handler:
             self.log.removeHandler(self._log_handler)
             self._log_handler.close()
 
     @lock
-    def focus(self, filter=None, exptime=None, binning=None, window=None,
-              start=2000, end=6000, step=500,
-              minmax=(1, 20), debug=False):
-
-        self._abort.clear()
-
+    def focus(
+        self,
+        filter=None,
+        exptime=None,
+        binning=None,
+        window=None,
+        start=2000,
+        end=6000,
+        step=500,
+        minmax=(0, 30),
+        debug=False,
+    ):
         self._debugging = debug
 
-        self.currentRun = self._getID()
+        self.current_run = self._get_id()
 
-        self._start = start
-        self._end = end
+        if not os.path.exists(os.path.join(SYSTEM_CONFIG_DIRECTORY, self.current_run)):
+            os.mkdir(os.path.join(SYSTEM_CONFIG_DIRECTORY, self.current_run))
 
-        if not os.path.exists(os.path.join(SYSTEM_CONFIG_DIRECTORY, self.currentRun)):
-            os.mkdir(os.path.join(SYSTEM_CONFIG_DIRECTORY, self.currentRun))
-
-        self._openLogger()
+        self._open_logger()
 
         if debug:
-            debug_file = open(os.path.join(debug, "autofocus.debug"), "r")
+            debug_file = open(os.path.join(debug, "autofocus.debug"))
             debug_data = yaml.load(debug_file.read())
 
             start = debug_data["start"]
@@ -255,279 +232,288 @@ class Autofocus(ChimeraObject, IAutofocus):
 
             debug_file.close()
 
-        positions = N.arange(start, end + 1, step)
+        positions = np.arange(start, end + 1, step)
 
         if not debug:
             # save parameter to ease a debug run later
-            debug_data = dict(id=self.currentRun, start=start, end=end, step=step)
+            debug_data = dict(id=self.current_run, start=start, end=end, step=step)
             try:
-                debug_file = open(os.path.join(SYSTEM_CONFIG_DIRECTORY, self.currentRun, "autofocus.debug"), "w")
+                debug_file = open(
+                    os.path.join(
+                        SYSTEM_CONFIG_DIRECTORY, self.current_run, "autofocus.debug"
+                    ),
+                    "w",
+                )
                 debug_file.write(yaml.dump(debug_data))
                 debug_file.close()
-            except IOError:
-                self.log.warning("Cannot save debug information. Debug will be a little harder later.")
+            except OSError:
+                self.log.warning(
+                    "Cannot save debug information. Debug will be a little harder later."
+                )
 
         self.log.debug("=" * 40)
-        self.log.debug("[%s] Starting autofocus run." % time.strftime("%c"))
+        self.log.debug("[{}] Starting autofocus run.".format(time.strftime("%c")))
         self.log.debug("=" * 40)
-        self.log.debug("Focus range: start=%d end=%d step=%d points=%d" % (start, end, step, len(positions)))
+        self.log.debug(
+            f"Focus range: start={start} end={end} step={step} points={len(positions)}"
+        )
 
         # images for debug mode
         if debug:
-            self._debug_images = ["%s/focus-%04d.fits" % (debug, i)
-                                  for i in range(1, len(positions) + 2)]
+            self._debug_images = [
+                f"{debug}/focus-{i:04d}.fits" for i in range(1, len(positions) + 2)
+            ]
 
-        self.imageRequest = ImageRequest()
-        self.imageRequest["exptime"] = exptime or 10
-        self.imageRequest["frames"] = 1
-        self.imageRequest["shutter"] = "OPEN"
+        self.image_request = ImageRequest()
+        self.image_request["exptime"] = exptime or 10
+        self.image_request["frames"] = 1
+        self.image_request["shutter"] = "OPEN"
 
         if filter:
             self.filter = filter
-            self.log.debug("Using filter %s." % self.filter)
+            self.log.debug(f"Using filter {self.filter}.")
         else:
             self.filter = False
             self.log.debug("Using current filter.")
 
         if binning:
-            self.imageRequest["binning"] = binning
+            self.image_request["binning"] = binning
 
         if window:
-            self.imageRequest["window"] = window
+            self.image_request["window"] = window
 
-        # 1. Take an image and evaluate average fit.
+        # 1. Find best star to focus on this field
 
-        # Check if at least one star is available
+        star_found = self._find_best_star_to_focus(self._take_image_and_resolve_stars())
 
-        # stars = self._takeImageAndResolveStars()
-        # star_found = self._findBestStarToFocus(stars)
-        #
-        # if not star_found:
-        #
-        #     tries = 0
-        #
-        #     while not star_found and tries < self["max_tries"]:
-        #         # check for abort signal
-        #         if self._abort.isSet():
-        #             self.log.warning('Aborting autofocus!')
-        #             raise ProgramExecutionAborted()
-        #
-        #         stars = self._takeImageAndResolveStars()
-        #         star_found = self._findBestStarToFocus(stars)
-        #         tries += 1
-        #
-        #     if not star_found:
-        #         raise StarNotFoundException("Couldn't find any suitable star to focus on. "
-        #                                     "Giving up after %d tries." % tries)
+        if not star_found:
+            tries = 0
+
+            while not star_found and tries < self["max_tries"]:
+                star_found = self._find_best_star_to_focus(
+                    self._take_image_and_resolve_stars()
+                )
+                tries += 1
+
+            if not star_found:
+                raise StarNotFoundException(
+                    f"Couldn't find a suitable star to focus on. Giving up after {tries} tries."
+                )
 
         try:
-            fit = self._fitFocus(positions, minmax)
+            fit = self._fit_focus(positions, minmax)
 
             if not self.best_fit or fit < self.best_fit:
                 self.best_fit = fit
 
-            return {"current_run": self.currentRun,
-                    "A": fit.A,
-                    "B": fit.B,
-                    "C": fit.C,
-                    "best": int(fit.best_focus[0])}
+            return {
+                "current_run": self.current_run,
+                "A": fit.a,
+                "B": fit.b,
+                "C": fit.c,
+                "best": int(fit.best_focus[0]),
+            }
 
         finally:
             # reset debug counter
             self._debug_image = 0
 
-    def _fitFocus(self, positions, minmax=None):
+    def _fit_focus(self, positions, minmax=None):
+        focuser = self.get_focuser()
+        initial_position = focuser.get_position()
 
-        focuser = self.getFocuser()
-        initial_position = focuser.getPosition()
-
-        self.log.debug("Initial focus position: %04d" % initial_position)
+        self.log.debug(f"Initial focus position: {initial_position:04d}")
 
         fwhm = []
         valid_positions = []
 
         for i, position in enumerate(positions):
+            self.log.debug(f"Moving focuser to {int(position)}")
 
-            # check for abort signal
-            if self._abort.isSet():
-                self.log.warning("Aborting autofocus! Moving focuser to initial position: %04d" % initial_position)
-                focuser.moveTo(initial_position)
-                raise ProgramExecutionAborted()
+            focuser.move_to(position)
 
-            aux_fwhm = []
-
-            self.log.debug("Moving focuser to %d" % int(position))
-
-            focuser.moveTo(position)
-
-            frame_path, frame = self._takeImage(position)
-            stars = self._findStars(frame_path)
-            star = dict()
+            frame_path, frame = self._take_image()
+            stars = self._find_stars(frame_path)
+            star = self._find_brighter_star(stars)
 
             star["CHIMERA_FLAGS"] = green("OK")
 
-            for s in stars:  # FIXME: remove this for.
-                if s['FLAGS'] == 0:  # and # s["FWHM_IMAGE"] > minmax[0] or s["FWHM_IMAGE"] < minmax[1]:
-                    aux_fwhm.append(s['FWHM_IMAGE'])
-
-            if len(aux_fwhm) < 5:
-                star["CHIMERA_FLAGS"] = red("Ignoring, Less than 5 good stars found.")
+            if abs(star["FWHM_IMAGE"] - 4.18) <= 0.02:
+                self.log.debug(
+                    f"Ignoring star at (X,Y)=({star['XWIN_IMAGE']},{star['YWIN_IMAGE']}) FWHM magic number={star['FWHM_IMAGE']:.3f}, FLUX={star['FLUX_BEST']:.3f}"
+                )
+                star["CHIMERA_FLAGS"] = red("Ignoring, SExtractor FWHM magic number.")
+            elif star["FWHM_IMAGE"] <= minmax[0] or star["FWHM_IMAGE"] >= minmax[1]:
+                self.log.debug(
+                    f"Ignoring star at (X,Y)=({star['XWIN_IMAGE']},{star['YWIN_IMAGE']}) FWHM magic number={star['FWHM_IMAGE']:.3f}, FLUX={star['FLUX_BEST']:.3f}"
+                )
+                star["CHIMERA_FLAGS"] = red("Ignoring, FWHM above/below minmax limits.")
             else:
-                mode = stats.mode(aux_fwhm).mode[0]
-                mean = N.mean(aux_fwhm)
-                median = N.median(aux_fwhm)
-                # std = N.std(aux_fwhm)
-                # logstr = "Adding point to curve. FWHM mode=%.3f STDEV=%.3f " % (mode, std)
-                logstr = "Adding point to curve. FWHM mode=%.3f " % mode
-                logstr += " mean=%.3f " % mean
-                logstr += " median=%.3f " % median
-                try:
-                    temp = focuser.getTemperature()
-                except (IOError, NotImplementedError) as e:
-                    temp = None
-                if temp:
-                    logstr += "TEMP=%.3f" % temp
-                self.log.debug(logstr)
-                star["FWHM"] = median
-                fwhm.append(median)
+                self.log.debug(
+                    f"Adding star to curve. (X,Y)=({star['XWIN_IMAGE']},{star['YWIN_IMAGE']}) FWHM={star['FWHM_IMAGE']:.3f} FLUX={star['FLUX_BEST']:.3f}"
+                )
+                fwhm.append(star["FWHM_IMAGE"])
                 valid_positions.append(position)
 
-            self.stepComplete(position, star, frame_path)
+            self.step_complete(position, star, frame_path)
 
         # fit a parabola to the points and save parameters
         try:
             if minmax:
-                self.log.debug("Minmax filtering FWHM (%.3f,%.3f)" % minmax)
+                self.log.debug("Minmax filtering FWHM ({:.3f},{:.3f})".format(*minmax))
 
-            fit = FocusFit.fit(N.array(valid_positions), N.array(fwhm), temperature=temp, minmax=minmax,
-                               filter=self.getFilter().getFilter())
-        except Exception, e:
-            focuser.moveTo(initial_position)
+            try:
+                temp = focuser.get_temperature()
+            except NotImplementedError:
+                temp = None
+            fit = FocusFit.fit(
+                np.array(valid_positions),
+                np.array(fwhm),
+                temperature=temp,
+                minmax=minmax,
+            )
+        except Exception:
+            focuser.move_to(initial_position)
 
-            raise FocusNotFoundException("Error trying to fit a focus curve. "
-                                         "Leaving focuser at %04d" % initial_position)
+            raise FocusNotFoundException(
+                f"Error trying to fit a focus curve. Leaving focuser at {initial_position:04d}"
+            )
 
-        fit.plot(os.path.join(SYSTEM_CONFIG_DIRECTORY, self.currentRun, "autofocus.plot.png"))
-        fit.log(os.path.join(SYSTEM_CONFIG_DIRECTORY, self.currentRun, "autofocus.plot.dat"))
+        fit.plot(
+            os.path.join(
+                SYSTEM_CONFIG_DIRECTORY, self.current_run, "autofocus.plot.png"
+            )
+        )
+        fit.log(
+            os.path.join(
+                SYSTEM_CONFIG_DIRECTORY, self.current_run, "autofocus.plot.dat"
+            )
+        )
 
         # leave focuser at best position
         try:
-            if N.isnan(fit.best_focus[0]):
-                raise FocusNotFoundException("Focus fitting error: fitting do not converges (NaN result). "
-                                             "See logs for more info.")
+            if np.isnan(fit.best_focus[0]):
+                raise FocusNotFoundException(
+                    "Focus fitting error: fitting do not converges (NaN result). See logs for more info."
+                )
 
-            self.log.debug("Best focus position: %.3f" % fit.best_focus[0])
-            if fit.best_focus[0] < self._start or fit.best_focus[0] > self._end:
-                self.log.debug(
-                    "Best focus position outside (start,end) = %i %i boundaries. Returning to initial position." % (
-                        self._start, self._end))
-                focuser.moveTo(initial_position)
-            else:
-                self.log.debug("Moving focuser to %.3f." % fit.best_focus[0])
-                focuser.moveTo(int(fit.best_focus[0]))
-        except InvalidFocusPositionException, e:
-            focuser.moveTo(initial_position)
-            raise FocusNotFoundException("Best guess was %s, but could not move the focuser.\n"
-                                         "%s\n"
-                                         "Returning to initial position." % (str(fit.best_focus[0]), str(e)))
+            self.log.debug(f"Best focus position: {fit.best_focus[0]:.3f}")
+            focuser.move_to(int(fit.best_focus[0]))
+        except InvalidFocusPositionException as e:
+            focuser.move_to(initial_position)
+            raise FocusNotFoundException(
+                f"Best guess was {str(fit.best_focus[0])}, but could not move the focuser.\n"
+                f"{str(e)}\n"
+                "Returning to initial position."
+            )
 
         return fit
 
-    def _takeImageAndResolveStars(self):
-
-        frame_path, frame = self._takeImage()
-        stars = self._findStars(frame_path)
+    def _take_image_and_resolve_stars(self):
+        frame_path, frame = self._take_image()
+        stars = self._find_stars(frame_path)
 
         return stars
 
-    def _takeImage(self, position=None):
-
+    def _take_image(self):
         if self._debugging:
             try:
                 frame = self._debug_images[self._debug_image]
                 self._debug_image += 1
 
-                img = Image.fromFile(frame)
-                srv = getImageServer(self.getManager())
+                img = Image.from_file(frame)
+                srv = get_image_server(self.get_manager())
                 return srv.register(img)
             except IndexError:
                 raise ChimeraException("Cannot find debug images")
 
-        if position is not None:
-            self.imageRequest["filename"] = os.path.basename(ImageUtil.makeFilename("focus-%i-$DATE-$TIME" % position))
-        else:
-            self.imageRequest["filename"] = os.path.basename(ImageUtil.makeFilename("focus-$DATE-$TIME"))
+        self.image_request["filename"] = os.path.basename(
+            ImageUtil.make_filename("focus-$DATE")
+        )
 
-        cam = self.getCam()
+        cam = self.get_cam()
 
         if self.filter:
-            filter = self.getFilter()
-            filter.setFilter(self.filter)
+            filter = self.get_filter()
+            filter.set_filter(self.filter)
 
-        frames = cam.expose(self.imageRequest)
+        frames = cam.expose(self.image_request)
 
         if frames:
             image = frames[0]
-            image_path = image.filename()
-            if not os.path.exists(image_path):  # If image is on a remote server, donwload it.
-
+            image_path = image.split(',')[0]
+            if not os.path.exists(
+                image_path
+            ):  # If image is on a remote server, donwload it.
                 #  If remote is windows, image_path will be c:\...\image.fits, so use ntpath instead of os.path.
-                if ':\\' in image_path:
+                if ":\\" in image_path:
                     modpath = ntpath
                 else:
                     modpath = os.path
-                image_path = ImageUtil.makeFilename(os.path.join(getImageServer(self.getManager()).defaultNightDir(),
-                                                                 modpath.basename(image_path)))
+                image_path = ImageUtil.make_filename(
+                    os.path.join(
+                        get_image_server(self.get_manager()).default_night_dir(),
+                        modpath.basename(image_path),
+                    )
+                )
                 t0 = time.time()
-                self.log.debug('Downloading image from server to %s' % image_path)
+                self.log.debug(f"Downloading image from server to {image_path}")
                 if not ImageUtil.download(image, image_path):
-                    raise ChimeraException('Error downloading image %s from %s' % (image_path, image.http()))
-                self.log.debug('Finished download. Took %3.2f seconds' % (time.time() - t0))
+                    raise ChimeraException(
+                        f"Error downloading image {image_path} from {image.http()}"
+                    )
+                self.log.debug(
+                    "Finished download. Took %3.2f seconds" % (time.time() - t0)
+                )
             return image_path, image
         else:
             raise Exception("Could not take an image")
 
-    def _findStars(self, frame_path):
-
-        frame = Image.fromFile(frame_path)
+    def _find_stars(self, frame_path):
+        frame = Image.from_file(frame_path)
 
         config = {}
-        config['PIXEL_SCALE'] = 0  # use WCS info
-        config['BACK_TYPE'] = "AUTO"
-
-        config['DETECT_MINAREA'] = 16
+        config["PIXEL_SCALE"] = 0  # use WCS info
+        config["BACK_TYPE"] = "AUTO"
 
         # CCD saturation level in ADUs.
-        s = self.getCam()["ccd_saturation_level"]
-        if s is not None:  # If there is no ccd_saturation_level on the config, use the default.
-            config['SATUR_LEVEL'] = s
+        s = self.get_cam()["ccd_saturation_level"]
+        if (
+            s is not None
+        ):  # If there is no ccd_saturation_level on the config, use the default.
+            config["SATUR_LEVEL"] = s
 
         # improve speed with higher threshold
-        config['DETECT_THRESH'] = 3.0
+        config["DETECT_THRESH"] = 3.0
 
         # no output, please
-        config['VERBOSE_TYPE'] = "QUIET"
+        config["VERBOSE_TYPE"] = "QUIET"
 
         # our "star" dict entry will contain all this members
-        config['PARAMETERS_LIST'] = ["NUMBER",
-                                     "XWIN_IMAGE", "YWIN_IMAGE",
-                                     "FLUX_BEST", "FWHM_IMAGE",
-                                     "FLAGS"]
+        config["PARAMETERS_LIST"] = [
+            "NUMBER",
+            "XWIN_IMAGE",
+            "YWIN_IMAGE",
+            "FLUX_BEST",
+            "FWHM_IMAGE",
+            "FLAGS",
+        ]
 
-        aux_fname = os.path.join(SYSTEM_CONFIG_DIRECTORY, self.currentRun,
-                                 os.path.splitext(os.path.basename(frame_path))[0])
-        catalogName = aux_fname + ".catalog"
-        configName = aux_fname + ".config"
-        return frame.extract(config, saveCatalog=catalogName, saveConfig=configName)
+        aux_fname = os.path.join(
+            SYSTEM_CONFIG_DIRECTORY,
+            self.current_run,
+            os.path.splitext(os.path.basename(frame_path))[0],
+        )
+        catalog_name = aux_fname + ".catalog"
+        config_name = aux_fname + ".config"
+        return frame.extract(config, saveCatalog=catalog_name, saveConfig=config_name)
 
-    def _findBestStarToFocus(self, catalog):
-
+    def _find_best_star_to_focus(self, catalog):
         # simple plan: brighter star
         # FIXME: avoid "border" stars
-        return self._findBrighterStar(catalog)
+        return self._find_brighter_star(catalog)
 
-    def _findBrighterStar(self, catalog):
-
+    def _find_brighter_star(self, catalog):
         fluxes = [star for star in catalog if star["FLAGS"] == 0]
 
         if not fluxes:  # empty catalog
@@ -538,5 +524,5 @@ class Autofocus(ChimeraObject, IAutofocus):
 
 if __name__ == "__main__":
     x = Autofocus()
-    # x.checkPointing()
-    x._takeImage()
+    # x.check_pointing()
+    x._take_image()
