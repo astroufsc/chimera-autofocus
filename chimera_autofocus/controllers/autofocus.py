@@ -700,6 +700,7 @@ class Autofocus(ChimeraObject, IAutofocus):
         best_star["CHIMERA_FLAGS"] = green("OK")
         best_star["METRIC"] = med
         best_star["METRIC_SIGMA"] = sig
+        best_star["METRIC_NAME"] = self._metric_name
         best_star["N_STARS"] = total_stars
         self.log.debug(
             f"Position {int(position)}: {self._metric_name}={med:.3f}+-{sig:.3f} "
@@ -760,6 +761,10 @@ class Autofocus(ChimeraObject, IAutofocus):
             "YWIN_IMAGE": 0,
             "FWHM_IMAGE": float("nan"),
             "FLUX_BEST": float("nan"),
+            "METRIC": float("nan"),
+            "METRIC_SIGMA": float("nan"),
+            "METRIC_NAME": self._metric_name,
+            "N_STARS": 0,
             "CHIMERA_FLAGS": red("No usable stars at this position."),
         }
 
