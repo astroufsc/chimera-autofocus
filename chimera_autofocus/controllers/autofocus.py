@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 import time
 
 import numpy as np
@@ -278,6 +279,10 @@ _FITTERS = {
 }
 
 
+class AutofocusAborted(ChimeraException):
+    """Raised inside a focus() run when stop() was requested."""
+
+
 class Autofocus(ChimeraObject, IAutofocus):
     """
     Auto focuser
@@ -340,6 +345,10 @@ class Autofocus(ChimeraObject, IAutofocus):
         # FLUX_RADIUS/SNR_WIN, forcing the FWHM metric on the legacy param list
         self._force_fwhm = False
 
+        # set by a concurrent stop(), polled by the focus() loop
+        self._abort = threading.Event()
+        self._initial_position = None
+
     def get_cam(self):
         return self.get_proxy(self["camera"])
 
@@ -391,6 +400,9 @@ class Autofocus(ChimeraObject, IAutofocus):
     ):
         self._debugging = debug
         self._force_fwhm = False
+        self._abort.clear()
+        # remember where we started so stop() (or any failure) can restore it
+        self._initial_position = self.get_focuser().get_position()
 
         self.current_run = self._get_id()
 
@@ -467,23 +479,27 @@ class Autofocus(ChimeraObject, IAutofocus):
 
         # 1. Find best star to focus on this field
 
-        star_found = self._find_best_star_to_focus(self._take_image_and_resolve_stars())
-
-        if not star_found:
-            tries = 0
-
-            while not star_found and tries < self["max_tries"]:
-                star_found = self._find_best_star_to_focus(
-                    self._take_image_and_resolve_stars()
-                )
-                tries += 1
+        try:
+            self._check_abort()
+            star_found = self._find_best_star_to_focus(
+                self._take_image_and_resolve_stars()
+            )
 
             if not star_found:
-                raise StarNotFoundException(
-                    f"Couldn't find a suitable star to focus on. Giving up after {tries} tries."
-                )
+                tries = 0
 
-        try:
+                while not star_found and tries < self["max_tries"]:
+                    self._check_abort()
+                    star_found = self._find_best_star_to_focus(
+                        self._take_image_and_resolve_stars()
+                    )
+                    tries += 1
+
+                if not star_found:
+                    raise StarNotFoundException(
+                        f"Couldn't find a suitable star to focus on. Giving up after {tries} tries."
+                    )
+
             fit = self._fit_focus(positions, minmax)
 
             # one auto-retry with a wider throw when the fit is not trustworthy
@@ -520,9 +536,37 @@ class Autofocus(ChimeraObject, IAutofocus):
             result.update({k: v for k, v in fit.params.items() if k != "valid_shape"})
             return result
 
+        except AutofocusAborted:
+            back = self._initial_position
+            self.log.warning(
+                f"Autofocus aborted by stop(); returning focuser to {back:04d}."
+            )
+            try:
+                self.get_focuser().move_to(int(back))
+            except Exception:
+                self.log.exception("Failed to restore focuser to initial position.")
+            raise FocusNotFoundException(
+                f"Autofocus aborted by user. Focuser returned to {back:04d}."
+            )
+
         finally:
             # reset debug counter
             self._debug_image = 0
+
+    # not @lock'd on purpose: must run concurrently with the locked focus()
+    def stop(self):
+        if not self._abort.is_set():
+            self.log.info("stop() requested: aborting focus sequence.")
+        self._abort.set()
+        # cut a running exposure short so the loop hits its next abort check
+        try:
+            self.get_cam().abort_exposure(readout=False)
+        except Exception:
+            pass
+
+    def _check_abort(self):
+        if self._abort.is_set():
+            raise AutofocusAborted()
 
     def _fit_focus(self, positions, minmax=None):
         focuser = self.get_focuser()
@@ -536,10 +580,16 @@ class Autofocus(ChimeraObject, IAutofocus):
         valid_positions = []
 
         for position in positions:
+            self._check_abort()
             self.log.debug(f"Moving focuser to {int(position)}")
             focuser.move_to(position)
 
-            med, sig, n, star, frame_path = self._measure_position(position, minmax)
+            try:
+                med, sig, n, star, frame_path = self._measure_position(position, minmax)
+            except Exception:
+                self._check_abort()  # a stop()-aborted exposure surfaces as an error
+                raise
+            self._check_abort()
 
             if star is not None and med is not None:
                 metric.append(med)
