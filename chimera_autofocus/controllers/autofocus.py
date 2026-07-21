@@ -1,8 +1,6 @@
 import logging
-import ntpath
 import os
 import time
-from math import sqrt
 
 import numpy as np
 import yaml
@@ -20,6 +18,14 @@ from chimera.util.image import Image, ImageUtil
 from chimera.util.output import green, red
 
 try:
+    from chimera.util.sexcatalog import WrongSExtractorfileError
+except ImportError:  # pragma: no cover - very old cores
+    WrongSExtractorfileError = Exception
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     plot = True
@@ -27,110 +33,249 @@ except (ImportError, RuntimeError, ClassLoaderException):
     plot = False
 
 
-class FocusFit:
-    def __init__(self):
-        # input
+def _robust_stats(values, sigma_clip=3.0, iters=3):
+    """Sigma-clipped median and MAD-derived sigma of an array.
+
+    Returns (median, sigma, n_used). Iterates a MAD sigma-clip so a few
+    contaminants (cosmic rays, doubles, one saturated star) cannot drag the
+    per-position estimate. This is what makes the metric resilient to the
+    star-to-star and frame-to-frame scatter that poor seeing injects.
+    """
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v) & (v > 0)]
+    if v.size == 0:
+        return float("nan"), float("nan"), 0
+
+    for _ in range(iters):
+        if v.size < 3:
+            break
+        med = np.median(v)
+        mad = 1.4826 * np.median(np.abs(v - med))
+        if mad == 0:
+            break
+        keep = np.abs(v - med) <= sigma_clip * mad
+        if keep.all():
+            break
+        v = v[keep]
+
+    med = float(np.median(v))
+    mad = float(1.4826 * np.median(np.abs(v - med))) if v.size else float("nan")
+    # floor so a single-star / zero-scatter point still gets a finite weight
+    sigma = mad if (np.isfinite(mad) and mad > 1e-3) else 0.05 * med
+    return med, sigma, int(v.size)
+
+
+class FocusResult:
+    """Outcome of fitting a focus curve, independent of the fit model.
+
+    Holds the sampled points, the fitted model evaluated on a dense grid (for
+    plotting), the estimated best focus, a goodness-of-fit RMS and the
+    pass/fail verdict of the quality gates.
+    """
+
+    def __init__(self, method):
+        self.method = method
         self.temperature = None
-        self.position = None
-        self.fwhm = None
         self.minmax = None
 
-        # calculated
-        self.a = 0
-        self.b = 0
-        self.c = 0
+        # sampled data
+        self.position = None  # np.array of focus positions
+        self.metric = None  # np.array of ensemble metric (FWHM or HFD)
+        self.sigma = None  # np.array of per-point uncertainty
+        self.nstars = None  # np.array of star count per point
 
-        self.fwhm_fit = None
-        self.err = 1e20
+        # model (dense, for plotting) and result
+        self.model_x = None
+        self.model_y = None
+        self.best_position = float("nan")
+        self.best_metric = float("nan")
+        self.rms = float("inf")
+        self.params = {}
 
-    best_focus = property(
-        lambda self: (
-            -self.B / (2 * self.A),
-            (-(self.B**2) + 4 * self.A * self.C) / (4 * self.A),
-        )
-    )
-
-    def plot(self, filename):
-        global plot
-
-        if plot:
-            plt.figure(1)
-            plt.plot(self.position, self.fwhm, "ro", label="data")
-            plt.plot(self.position, self.fwhm_fit, "b--", label="fit")
-            plt.plot(
-                [self.best_focus[0]],
-                [self.best_focus[1]],
-                "bD",
-                label="best focus from fit",
-            )
-
-            if self.minmax:
-                plt.ylim(*self.minmax)
-
-            plt.title("Focus")
-            plt.xlabel("Focus position")
-            plt.ylabel("FWHM (pixel)")
-            plt.savefig(filename)
-
-    def log(self, filename):
-        log = open(filename, "w")
-
-        print("#", time.strftime("%c"), file=log)
-        print("# A={:f} B={:f} C={:f}".format(*tuple(self)), file=log)
-        print(
-            "# best focus position: {:.3f}(FWHM {:.3f})".format(*self.best_focus),
-            file=log,
-        )
-        if self.minmax:
-            print(f"# minmax filtering: {str(self.minmax)}", file=log)
-
-        if self.temperature:
-            print(f"# focuser temperature: {self.temperature:.3f}", file=log)
-
-        for position, fwhm in zip(self.position, self.fwhm):
-            print(position, fwhm, file=log)
-
-        log.close()
-
-    def __iter__(self):
-        return (self.a, self.b, self.c).__iter__()
-
-    def __cmp__(self, other):
-        if isinstance(other, FocusFit):
-            return self.err - other.err
-        else:
-            return self.err - other
-
-    def __hash__(self):
-        return hash((self.a, self.b, self.c, self.err))
+        # gate verdict
+        self.ok = False
+        self.reason = ""
 
     def __bool__(self):
-        return (self.position is not None) and (self.fwhm is not None)
+        return self.ok
 
-    @staticmethod
-    def fit(position, fwhm, temperature=None, minmax=None):
-        if minmax and len(minmax) >= 2:
-            idxs = (fwhm >= minmax[0]) & (fwhm <= minmax[1])
-            position = position[idxs]
-            fwhm = fwhm[idxs]
+    def plot(self, filename, metric_name="metric"):
+        global plot
+        if not plot:
+            return
 
-        a, b, c = np.polyfit(position, fwhm, 2)
+        plt.figure(1)
+        plt.clf()
+        if self.sigma is not None:
+            plt.errorbar(
+                self.position,
+                self.metric,
+                yerr=self.sigma,
+                fmt="ro",
+                ecolor="0.6",
+                capsize=2,
+                label="data",
+            )
+        else:
+            plt.plot(self.position, self.metric, "ro", label="data")
 
-        fwhm_fit = np.polyval([a, b, c], position)
+        if self.model_x is not None:
+            plt.plot(self.model_x, self.model_y, "b--", label=f"fit ({self.method})")
 
-        err = sqrt(sum((fwhm_fit - fwhm) ** 2) / len(position))
+        if np.isfinite(self.best_position):
+            plt.plot(
+                [self.best_position],
+                [self.best_metric],
+                "bD",
+                label="best focus",
+            )
 
-        fit = FocusFit()
-        fit.position = position
-        fit.fwhm = fwhm
-        fit.temperature = temperature
-        fit.minmax = minmax
+        if self.minmax:
+            plt.ylim(*self.minmax)
 
-        fit.a, fit.b, fit.c = a, b, c
-        fit.err = err
-        fit.fwhm_fit = fwhm_fit
+        plt.title(f"Focus ({self.method}) {'OK' if self.ok else 'REJECTED'}")
+        plt.xlabel("Focus position")
+        plt.ylabel(f"{metric_name} (pixel)")
+        plt.legend(loc="best", fontsize="small")
+        plt.savefig(filename)
+        plt.close(1)
 
-        return fit
+    def log(self, filename):
+        with open(filename, "w") as log:
+            print("#", time.strftime("%c"), file=log)
+            print(f"# method: {self.method}", file=log)
+            print(f"# params: {self.params}", file=log)
+            print(
+                f"# best focus position: {self.best_position:.3f} "
+                f"(metric {self.best_metric:.3f})",
+                file=log,
+            )
+            print(f"# fit RMS: {self.rms:.4f}", file=log)
+            print(f"# gate: {'OK' if self.ok else 'REJECTED'} ({self.reason})", file=log)
+            if self.minmax:
+                print(f"# minmax filtering: {self.minmax}", file=log)
+            if self.temperature is not None:
+                print(f"# focuser temperature: {self.temperature:.3f}", file=log)
+            print("# position metric sigma nstars", file=log)
+            for i in range(len(self.position)):
+                sig = self.sigma[i] if self.sigma is not None else float("nan")
+                n = int(self.nstars[i]) if self.nstars is not None else 0
+                print(f"{self.position[i]} {self.metric[i]:.4f} {sig:.4f} {n}", file=log)
+
+
+#
+# Fitters. Each takes (x, y, sigma) and returns a partially-filled FocusResult
+# with best_position, best_metric, model curve, rms and a shape-validity flag in
+# params["valid_shape"]. Common gates (range, rms, point count) are applied by
+# the controller so every method is held to the same bar.
+#
+
+
+def _dense_grid(x):
+    return np.linspace(float(np.min(x)), float(np.max(x)), 200)
+
+
+def fit_parabola(x, y, sigma):
+    """Legacy model: parabola through the metric points."""
+    res = FocusResult("parabola")
+    w = 1.0 / np.clip(sigma, 1e-3, None)
+    a, b, c = np.polyfit(x, y, 2, w=w)
+    res.params = {"a": float(a), "b": float(b), "c": float(c)}
+    res.params["valid_shape"] = bool(a > 0)
+
+    res.best_position = float(-b / (2 * a)) if a != 0 else float("nan")
+    res.best_metric = float(np.polyval([a, b, c], res.best_position))
+    res.model_x = _dense_grid(x)
+    res.model_y = np.polyval([a, b, c], res.model_x)
+    res.rms = float(np.sqrt(np.mean((np.polyval([a, b, c], x) - y) ** 2)))
+    return res
+
+
+def fit_hyperbola(x, y, sigma):
+    """HFD/FWHM vs defocus is a hyperbola: y**2 is a parabola in x.
+
+    Fitting the parabola to y**2 linearizes the well-defocused wings (where the
+    curve is a straight V) and lets the floor term absorb the seeing, so the
+    vertex is far less sensitive to the poorly-constrained bottom than a plain
+    parabola on y.
+    """
+    res = FocusResult("hyperbola")
+    y2 = y**2
+    # sigma(y**2) = 2 y sigma_y ; weight residuals of y**2 accordingly
+    w = 1.0 / np.clip(2.0 * y * sigma, 1e-3, None)
+    p, q, r = np.polyfit(x, y2, 2, w=w)
+    res.params = {"p": float(p), "q": float(q), "r": float(r)}
+    res.params["valid_shape"] = bool(p > 0)
+
+    res.best_position = float(-q / (2 * p)) if p != 0 else float("nan")
+    floor2 = r - q**2 / (4 * p) if p != 0 else float("nan")
+    res.best_metric = float(np.sqrt(floor2)) if floor2 > 0 else float("nan")
+
+    res.model_x = _dense_grid(x)
+    model_y2 = np.polyval([p, q, r], res.model_x)
+    res.model_y = np.sqrt(np.clip(model_y2, 0, None))
+    fit_y = np.sqrt(np.clip(np.polyval([p, q, r], x), 0, None))
+    res.rms = float(np.sqrt(np.mean((fit_y - y) ** 2)))
+    return res
+
+
+def fit_vcurve(x, y, sigma):
+    """Two-line V-curve: best focus is where the linear wings intersect.
+
+    The intercept is set by the bright, high-SNR defocused wings and is immune
+    to the seeing floor at the bottom of the curve. Needs the minimum to be
+    bracketed with >= 2 points on each side.
+    """
+    res = FocusResult("vcurve")
+    order = np.argsort(x)
+    x = np.asarray(x)[order]
+    y = np.asarray(y)[order]
+
+    imin = int(np.argmin(y))
+    left = slice(0, imin + 1)
+    right = slice(imin, len(x))
+
+    if (imin + 1) < 2 or (len(x) - imin) < 2:
+        res.params = {"valid_shape": False}
+        res.reason = "minimum not bracketed by >=2 points per wing"
+        res.model_x = _dense_grid(x)
+        res.model_y = np.full_like(res.model_x, np.median(y))
+        return res
+
+    m1, b1 = np.polyfit(x[left], y[left], 1)
+    m2, b2 = np.polyfit(x[right], y[right], 1)
+
+    res.params = {
+        "m_left": float(m1),
+        "b_left": float(b1),
+        "m_right": float(m2),
+        "b_right": float(b2),
+    }
+    # a real V has a descending left wing and an ascending right wing
+    valid = (m1 < 0) and (m2 > 0)
+    res.params["valid_shape"] = bool(valid)
+
+    if m1 != m2:
+        xstar = (b2 - b1) / (m1 - m2)
+    else:
+        xstar = float("nan")
+    res.best_position = float(xstar)
+    res.best_metric = float(m1 * xstar + b1) if np.isfinite(xstar) else float("nan")
+
+    res.model_x = _dense_grid(x)
+    res.model_y = np.where(
+        res.model_x <= xstar, m1 * res.model_x + b1, m2 * res.model_x + b2
+    )
+    model_at = np.where(x <= xstar, m1 * x + b1, m2 * x + b2)
+    res.rms = float(np.sqrt(np.mean((model_at - y) ** 2)))
+    return res
+
+
+_FITTERS = {
+    "parabola": fit_parabola,
+    "hyperbola": fit_hyperbola,
+    "vcurve": fit_vcurve,
+}
 
 
 class Autofocus(ChimeraObject, IAutofocus):
@@ -138,23 +283,42 @@ class Autofocus(ChimeraObject, IAutofocus):
     Auto focuser
     ============
 
-    This instrument will try to characterizes the current system and
-    fit a parabola to a curve made of a star FWHM versus focus
-    positions.
+    Characterises the system by fitting a focus curve of a star-image size
+    metric versus focuser position and leaving the focuser at the minimum.
 
-    1) take exposure to find focus star.
+    Resilient variant for poor / variable seeing (see
+    docs/plans/robust-focus-poor-seeing.md):
 
-    2) set window and binning if necessary and start iteration:
+    - metric is a robust, sigma-clipped ensemble over the N best stars in the
+      field (``n_stars``) rather than a single star, optionally averaged over
+      ``frames_per_point`` exposures, which beats down atmospheric scatter;
+    - the metric is Half-Flux Diameter by default (``focus_metric``), which
+      stays near-linear in defocus and less seeing-sensitive than FWHM;
+    - the curve is fit with a hyperbola / V-curve / parabola (``fit_method``)
+      whose estimate is driven by the well-behaved wings, then gated on shape,
+      range, point count and RMS before the focuser is moved. On a failed gate
+      it returns to the initial position (optionally retrying with a wider
+      throw) instead of slewing to a garbage vertex.
 
-       Get n points starting at min_pos and ending at max_pos focus positions,
-       and for each position measure FWHM of a target star (currently the
-       brighter star in the field).
-
-       Fit a parabola to the FWHM points measured.
-
-    3) Leave focuser at best focus point (parabola vertice)
-
+    Setting ``focus_metric="fwhm"``, ``fit_method="parabola"``, ``n_stars=1``
+    and ``frames_per_point=1`` reproduces the legacy single-star behaviour.
     """
+
+    __config__ = {
+        # metric
+        "focus_metric": "hfd",  # "hfd" | "fwhm"
+        "n_stars": 15,  # max stars in the per-point ensemble
+        "min_stars": 3,  # below this a point is invalid
+        "ellipticity_max": 0.4,  # shape cut (reject trails/doubles/edge coma)
+        "border_reject": 32,  # drop stars this close to the frame edge [px]
+        "sigma_clip": 3.0,  # ensemble sigma-clip threshold
+        "frames_per_point": 1,  # exposures averaged per focus position
+        # fit + gates
+        "fit_method": "hyperbola",  # "hyperbola" | "vcurve" | "parabola"
+        "min_points": 5,  # valid points required to accept a fit
+        "max_fit_rms": 3.0,  # reject fits worse than this [px]
+        "retry_widen": True,  # one auto-retry with a wider throw on gate fail
+    }
 
     def __init__(self):
         ChimeraObject.__init__(self)
@@ -171,6 +335,10 @@ class Autofocus(ChimeraObject, IAutofocus):
         self._debug_image = 0
 
         self._log_handler = None
+
+        # set True once we learn the deployed core parser can't read
+        # FLUX_RADIUS/SNR_WIN, forcing the FWHM metric on the legacy param list
+        self._force_fwhm = False
 
     def get_cam(self):
         return self.get_proxy(self["camera"])
@@ -200,6 +368,14 @@ class Autofocus(ChimeraObject, IAutofocus):
             self.log.removeHandler(self._log_handler)
             self._log_handler.close()
 
+    @property
+    def _use_hfd(self):
+        return self["focus_metric"] == "hfd" and not self._force_fwhm
+
+    @property
+    def _metric_name(self):
+        return "HFD" if self._use_hfd else "FWHM"
+
     @lock
     def focus(
         self,
@@ -214,6 +390,7 @@ class Autofocus(ChimeraObject, IAutofocus):
         debug=False,
     ):
         self._debugging = debug
+        self._force_fwhm = False
 
         self.current_run = self._get_id()
 
@@ -232,7 +409,9 @@ class Autofocus(ChimeraObject, IAutofocus):
 
             debug_file.close()
 
-        positions = np.arange(start, end + 1, step)
+        # plain ints, not np.int64: these go over the bus to focuser.move_to()
+        # and msgspec cannot serialize numpy scalars
+        positions = [int(p) for p in np.arange(start, end + 1, step)]
 
         if not debug:
             # save parameter to ease a debug run later
@@ -256,6 +435,10 @@ class Autofocus(ChimeraObject, IAutofocus):
         self.log.debug("=" * 40)
         self.log.debug(
             f"Focus range: start={start} end={end} step={step} points={len(positions)}"
+        )
+        self.log.debug(
+            f"Metric={self._metric_name} fit={self['fit_method']} "
+            f"n_stars={self['n_stars']} frames_per_point={self['frames_per_point']}"
         )
 
         # images for debug mode
@@ -303,16 +486,39 @@ class Autofocus(ChimeraObject, IAutofocus):
         try:
             fit = self._fit_focus(positions, minmax)
 
-            if not self.best_fit or fit < self.best_fit:
+            # one auto-retry with a wider throw when the fit is not trustworthy
+            if not fit.ok and self["retry_widen"]:
+                span = max(end - start, step)
+                wide_start = int(start - span // 2)
+                wide_end = int(end + span // 2)
+                wide = [int(p) for p in np.arange(wide_start, wide_end + 1, step)]
+                self.log.warning(
+                    f"Fit rejected ({fit.reason}); retrying with wider throw "
+                    f"[{wide_start}, {wide_end}]."
+                )
+                fit = self._fit_focus(wide, minmax)
+
+            if not fit.ok:
+                focuser = self.get_focuser()
+                raise FocusNotFoundException(
+                    f"Could not find a trustworthy focus: {fit.reason}. "
+                    f"Leaving focuser at {focuser.get_position():04d}."
+                )
+
+            if not self.best_fit or fit.rms < self.best_fit.rms:
                 self.best_fit = fit
 
-            return {
+            result = {
                 "current_run": self.current_run,
-                "A": fit.a,
-                "B": fit.b,
-                "C": fit.c,
-                "best": int(fit.best_focus[0]),
+                "method": fit.method,
+                "best": int(round(fit.best_position)),
+                "best_metric": float(fit.best_metric),
+                "metric": self._metric_name,
+                "rms": float(fit.rms),
+                "n_points": int(len(fit.position)),
             }
+            result.update({k: v for k, v in fit.params.items() if k != "valid_shape"})
+            return result
 
         finally:
             # reset debug counter
@@ -324,90 +530,242 @@ class Autofocus(ChimeraObject, IAutofocus):
 
         self.log.debug(f"Initial focus position: {initial_position:04d}")
 
-        fwhm = []
+        metric = []
+        sigma = []
+        nstars = []
         valid_positions = []
 
-        for i, position in enumerate(positions):
+        for position in positions:
             self.log.debug(f"Moving focuser to {int(position)}")
-
             focuser.move_to(position)
 
-            frame_path, frame = self._take_image()
-            stars = self._find_stars(frame_path)
-            star = self._find_brighter_star(stars)
+            med, sig, n, star, frame_path = self._measure_position(position, minmax)
 
-            star["CHIMERA_FLAGS"] = green("OK")
-
-            if abs(star["FWHM_IMAGE"] - 4.18) <= 0.02:
-                self.log.debug(
-                    f"Ignoring star at (X,Y)=({star['XWIN_IMAGE']},{star['YWIN_IMAGE']}) FWHM magic number={star['FWHM_IMAGE']:.3f}, FLUX={star['FLUX_BEST']:.3f}"
-                )
-                star["CHIMERA_FLAGS"] = red("Ignoring, SExtractor FWHM magic number.")
-            elif star["FWHM_IMAGE"] <= minmax[0] or star["FWHM_IMAGE"] >= minmax[1]:
-                self.log.debug(
-                    f"Ignoring star at (X,Y)=({star['XWIN_IMAGE']},{star['YWIN_IMAGE']}) FWHM magic number={star['FWHM_IMAGE']:.3f}, FLUX={star['FLUX_BEST']:.3f}"
-                )
-                star["CHIMERA_FLAGS"] = red("Ignoring, FWHM above/below minmax limits.")
-            else:
-                self.log.debug(
-                    f"Adding star to curve. (X,Y)=({star['XWIN_IMAGE']},{star['YWIN_IMAGE']}) FWHM={star['FWHM_IMAGE']:.3f} FLUX={star['FLUX_BEST']:.3f}"
-                )
-                fwhm.append(star["FWHM_IMAGE"])
+            if star is not None and med is not None:
+                metric.append(med)
+                sigma.append(sig)
+                nstars.append(n)
                 valid_positions.append(position)
 
-            self.step_complete(position, star, frame_path)
+            self.step_complete(int(position), star or {}, frame_path)
 
-        # fit a parabola to the points and save parameters
-        try:
-            if minmax:
-                self.log.debug("Minmax filtering FWHM ({:.3f},{:.3f})".format(*minmax))
-
-            try:
-                temp = focuser.get_temperature()
-            except NotImplementedError:
-                temp = None
-            fit = FocusFit.fit(
-                np.array(valid_positions),
-                np.array(fwhm),
-                temperature=temp,
-                minmax=minmax,
-            )
-        except Exception:
+        if len(valid_positions) < self["min_points"]:
             focuser.move_to(initial_position)
-
             raise FocusNotFoundException(
-                f"Error trying to fit a focus curve. Leaving focuser at {initial_position:04d}"
+                f"Only {len(valid_positions)} valid points (< min_points="
+                f"{self['min_points']}). Leaving focuser at {initial_position:04d}."
             )
+
+        try:
+            temp = focuser.get_temperature()
+        except Exception:
+            temp = None
+
+        fit = self._run_fit(
+            np.array(valid_positions, dtype=float),
+            np.array(metric, dtype=float),
+            np.array(sigma, dtype=float),
+            np.array(nstars, dtype=int),
+            minmax=minmax,
+            temperature=temp,
+        )
 
         fit.plot(
             os.path.join(
                 SYSTEM_CONFIG_DIRECTORY, self.current_run, "autofocus.plot.png"
-            )
+            ),
+            metric_name=self._metric_name,
         )
         fit.log(
-            os.path.join(
-                SYSTEM_CONFIG_DIRECTORY, self.current_run, "autofocus.plot.dat"
-            )
+            os.path.join(SYSTEM_CONFIG_DIRECTORY, self.current_run, "autofocus.plot.dat")
         )
 
-        # leave focuser at best position
-        try:
-            if np.isnan(fit.best_focus[0]):
-                raise FocusNotFoundException(
-                    "Focus fitting error: fitting do not converges (NaN result). See logs for more info."
-                )
+        if not fit.ok:
+            # do not chase an untrustworthy vertex: park at the initial position
+            self.log.warning(f"Fit rejected: {fit.reason}")
+            focuser.move_to(initial_position)
+            return fit
 
-            self.log.debug(f"Best focus position: {fit.best_focus[0]:.3f}")
-            focuser.move_to(int(fit.best_focus[0]))
+        try:
+            self.log.debug(
+                f"Best focus position: {fit.best_position:.3f} "
+                f"({self._metric_name} {fit.best_metric:.3f}, RMS {fit.rms:.3f})"
+            )
+            focuser.move_to(int(round(fit.best_position)))
         except InvalidFocusPositionException as e:
             focuser.move_to(initial_position)
-            raise FocusNotFoundException(
-                f"Best guess was {str(fit.best_focus[0])}, but could not move the focuser.\n"
-                f"{str(e)}\n"
-                "Returning to initial position."
-            )
+            fit.ok = False
+            fit.reason = f"focuser rejected move to {fit.best_position:.0f}: {e}"
+            self.log.warning(fit.reason)
 
         return fit
+
+    def _run_fit(self, position, metric, sigma, nstars, minmax=None, temperature=None):
+        fitter = _FITTERS.get(self["fit_method"], fit_hyperbola)
+        fit = fitter(position, metric, sigma)
+
+        fit.position = position
+        fit.metric = metric
+        fit.sigma = sigma
+        fit.nstars = nstars
+        fit.minmax = minmax
+        fit.temperature = temperature
+
+        # common quality gates, applied uniformly to every fit method
+        lo, hi = float(np.min(position)), float(np.max(position))
+        if not fit.params.get("valid_shape", False):
+            fit.ok, fit.reason = False, "curve has no clear minimum (bad shape)"
+        elif not np.isfinite(fit.best_position):
+            fit.ok, fit.reason = False, "fit did not converge (non-finite vertex)"
+        elif not (lo <= fit.best_position <= hi):
+            fit.ok, fit.reason = (
+                False,
+                f"best focus {fit.best_position:.0f} outside sampled range "
+                f"[{lo:.0f}, {hi:.0f}] (extrapolation)",
+            )
+        elif fit.rms > self["max_fit_rms"]:
+            fit.ok, fit.reason = (
+                False,
+                f"fit RMS {fit.rms:.2f} > max_fit_rms {self['max_fit_rms']}",
+            )
+        else:
+            fit.ok, fit.reason = True, "ok"
+
+        return fit
+
+    #
+    # Per-position measurement
+    #
+
+    def _measure_position(self, position, minmax):
+        """Measure the ensemble metric at the current focuser position.
+
+        Returns (median_metric, sigma, n_stars, summary_star, last_frame_path).
+        Averages over ``frames_per_point`` exposures (median of the per-frame
+        ensemble medians). ``summary_star`` is the brightest accepted star,
+        annotated with CHIMERA_FLAGS and the ensemble result, for the
+        step_complete event and the focus CLI.
+        """
+        n_frames = 1 if self._debugging else max(1, int(self["frames_per_point"]))
+
+        frame_meds = []
+        best_star = None
+        last_frame_path = None
+        total_stars = 0
+
+        for _ in range(n_frames):
+            frame_path, frame = self._take_image()
+            last_frame_path = frame_path
+
+            catalog = self._find_stars(frame_path)
+            image = Image.from_file(frame_path)
+            try:
+                width, height = image.width(), image.height()
+            except Exception:
+                width, height = None, None
+
+            stars = self._select_stars(catalog, width, height, minmax)
+            if not stars:
+                continue
+
+            values = [self._star_metric(s) for s in stars]
+            med, sig, n = _robust_stats(values, sigma_clip=self["sigma_clip"])
+            if n < self["min_stars"] or not np.isfinite(med):
+                continue
+
+            frame_meds.append((med, sig, n))
+            total_stars = max(total_stars, n)
+
+            brightest = max(stars, key=lambda s: s["FLUX_BEST"])
+            if best_star is None or brightest["FLUX_BEST"] > best_star["FLUX_BEST"]:
+                best_star = brightest
+
+        if not frame_meds:
+            self.log.debug(
+                f"Position {int(position)}: no usable stars "
+                f"(need >= {self['min_stars']}). Skipping point."
+            )
+            # still hand something to step_complete for display continuity
+            star = self._fallback_star(last_frame_path)
+            return None, None, 0, star, last_frame_path
+
+        meds = np.array([m for m, _, _ in frame_meds])
+        med = float(np.median(meds))
+        # combine per-frame sigmas and add frame-to-frame scatter
+        sig = float(np.median([s for _, s, _ in frame_meds]))
+        if len(meds) > 1:
+            sig = float(np.hypot(sig, np.std(meds)))
+
+        best_star = dict(best_star)
+        best_star["CHIMERA_FLAGS"] = green("OK")
+        best_star["METRIC"] = med
+        best_star["METRIC_SIGMA"] = sig
+        best_star["N_STARS"] = total_stars
+        self.log.debug(
+            f"Position {int(position)}: {self._metric_name}={med:.3f}+-{sig:.3f} "
+            f"from {total_stars} stars over {len(frame_meds)} frame(s)."
+        )
+        return med, sig, total_stars, best_star, last_frame_path
+
+    def _star_metric(self, star):
+        """Star-image size in pixels: HFD (2*half-light radius) or FWHM."""
+        if self._use_hfd:
+            r = star.get("FLUX_RADIUS")
+            if r is not None:
+                return 2.0 * float(r)
+        return float(star["FWHM_IMAGE"])
+
+    def _select_stars(self, catalog, width, height, minmax):
+        """Keep the brightest, well-behaved stars for the ensemble.
+
+        Rejects flagged (saturated/blended/truncated), border, elongated and
+        out-of-range sources, then returns the brightest ``n_stars``. This is
+        where the fragile single-brightest-star choice (which is the most
+        likely to be saturated at best focus) is replaced by a clean sample.
+        """
+        border = self["border_reject"]
+        ell_max = self["ellipticity_max"]
+        good = []
+        for s in catalog:
+            if s.get("FLAGS", 0) != 0:
+                continue
+
+            x, y = s["XWIN_IMAGE"], s["YWIN_IMAGE"]
+            if width and height:
+                if x < border or y < border or x > width - border or y > height - border:
+                    continue
+
+            ell = s.get("ELLIPTICITY")
+            if ell is not None and ell > ell_max:
+                continue
+
+            m = self._star_metric(s)
+            if not np.isfinite(m) or m <= 0:
+                continue
+            if minmax and (m <= minmax[0] or m >= minmax[1]):
+                continue
+            # legacy SExtractor Gaussian-FWHM failure sentinel
+            if not self._use_hfd and abs(m - 4.18) <= 0.02:
+                continue
+
+            good.append(s)
+
+        good.sort(key=lambda s: s["FLUX_BEST"], reverse=True)
+        return good[: self["n_stars"]]
+
+    def _fallback_star(self, frame_path):
+        """A minimal star dict so step_complete/CLI never KeyError on a skip."""
+        return {
+            "XWIN_IMAGE": 0,
+            "YWIN_IMAGE": 0,
+            "FWHM_IMAGE": float("nan"),
+            "FLUX_BEST": float("nan"),
+            "CHIMERA_FLAGS": red("No usable stars at this position."),
+        }
+
+    #
+    # Imaging / extraction
+    #
 
     def _take_image_and_resolve_stars(self):
         frame_path, frame = self._take_image()
@@ -422,8 +780,10 @@ class Autofocus(ChimeraObject, IAutofocus):
                 self._debug_image += 1
 
                 img = Image.from_file(frame)
-                srv = get_image_server(self.get_manager())
-                return srv.register(img)
+                srv = get_image_server(self)
+                if srv is not None:
+                    return srv.register(img)
+                return frame, img
             except IndexError:
                 raise ChimeraException("Cannot find debug images")
 
@@ -439,35 +799,25 @@ class Autofocus(ChimeraObject, IAutofocus):
 
         frames = cam.expose(self.image_request)
 
-        if frames:
-            image = frames[0]
-            image_path = image.split(',')[0]
-            if not os.path.exists(
-                image_path
-            ):  # If image is on a remote server, donwload it.
-                #  If remote is windows, image_path will be c:\...\image.fits, so use ntpath instead of os.path.
-                if ":\\" in image_path:
-                    modpath = ntpath
-                else:
-                    modpath = os.path
-                image_path = ImageUtil.make_filename(
-                    os.path.join(
-                        get_image_server(self.get_manager()).default_night_dir(),
-                        modpath.basename(image_path),
-                    )
-                )
-                t0 = time.time()
-                self.log.debug(f"Downloading image from server to {image_path}")
-                if not ImageUtil.download(image, image_path):
-                    raise ChimeraException(
-                        f"Error downloading image {image_path} from {image.http()}"
-                    )
-                self.log.debug(
-                    "Finished download. Took %3.2f seconds" % (time.time() - t0)
-                )
-            return image_path, image
-        else:
+        if not frames:
             raise Exception("Could not take an image")
+
+        image = Image.from_url(frames[0])
+        if image is None:
+            raise ChimeraException(f"Could not load image from {frames[0]}")
+
+        if not os.path.exists(image.filename):
+            t0 = time.time()
+            self.log.debug(f"Downloading image from server to {image.filename}")
+            if not ImageUtil.download(image):
+                raise ChimeraException(
+                    f"Error downloading image {image.filename} from {image.http()}"
+                )
+            self.log.debug(
+                "Finished download. Took %3.2f seconds" % (time.time() - t0)
+            )
+
+        return image.filename, image
 
     def _find_stars(self, frame_path):
         frame = Image.from_file(frame_path)
@@ -489,15 +839,8 @@ class Autofocus(ChimeraObject, IAutofocus):
         # no output, please
         config["VERBOSE_TYPE"] = "QUIET"
 
-        # our "star" dict entry will contain all this members
-        config["PARAMETERS_LIST"] = [
-            "NUMBER",
-            "XWIN_IMAGE",
-            "YWIN_IMAGE",
-            "FLUX_BEST",
-            "FWHM_IMAGE",
-            "FLAGS",
-        ]
+        # our "star" dict entry will contain all these members
+        config["PARAMETERS_LIST"] = self._sex_params()
 
         aux_fname = os.path.join(
             SYSTEM_CONFIG_DIRECTORY,
@@ -506,7 +849,45 @@ class Autofocus(ChimeraObject, IAutofocus):
         )
         catalog_name = aux_fname + ".catalog"
         config_name = aux_fname + ".config"
-        return frame.extract(config, saveCatalog=catalog_name, saveConfig=config_name)
+        try:
+            return frame.extract(
+                params=config, save_catalog=catalog_name, save_config=config_name
+            )
+        except WrongSExtractorfileError:
+            # deployed core parser doesn't know FLUX_RADIUS/SNR_WIN: drop to the
+            # legacy columns and the FWHM metric, then retry once
+            if self._force_fwhm:
+                raise
+            self._force_fwhm = True
+            self.log.warning(
+                "Core catalog parser rejects FLUX_RADIUS/SNR_WIN; falling back "
+                "to the FWHM metric on the legacy parameter list. Register those "
+                "columns in chimera/util/sexcatalog.py to enable HFD."
+            )
+            config["PARAMETERS_LIST"] = self._sex_params()
+            return frame.extract(
+                params=config, save_catalog=catalog_name, save_config=config_name
+            )
+
+    def _sex_params(self):
+        """SExtractor output columns; the HFD extras drop out on legacy cores.
+
+        ELLIPTICITY is registered in every current core, so the shape cut
+        survives the fallback; FLUX_RADIUS (HFD) and SNR_WIN are the ones a
+        legacy parser rejects.
+        """
+        params = [
+            "NUMBER",
+            "XWIN_IMAGE",
+            "YWIN_IMAGE",
+            "FLUX_BEST",
+            "FWHM_IMAGE",
+            "ELLIPTICITY",
+            "FLAGS",
+        ]
+        if not self._force_fwhm:
+            params[5:5] = ["FLUX_RADIUS", "SNR_WIN"]
+        return params
 
     def _find_best_star_to_focus(self, catalog):
         # simple plan: brighter star
