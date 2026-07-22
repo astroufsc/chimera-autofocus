@@ -216,9 +216,12 @@ Before moving the focuser, require the fit to pass:
   (`>= min_points`);
 - for the V-curve, the two wing slopes agree within tolerance.
 
-On failure: **return the focuser to its initial position** (as today), raise
-`FocusNotFoundException` with the diagnostic, and — if configured — auto-retry
-with a wider throw once. Never slew to an out-of-range or maximum "vertex."
+On failure: **return the focuser to its initial position** (as today) and raise
+`FocusNotFoundException` with the diagnostic. Never slew to an out-of-range or
+maximum "vertex." Failing on the first try is deliberate — the operator picks
+the range, so a bad one should be reported, not worked around. The widening
+retry (`retry_widen`) is off by default: it swept past the commanded range and
+is not clamped to the focuser limits.
 Replace the `abs(FWHM - 4.18) <= 0.02` magic-number hack with proper
 `FLAGS`/S-N/HFD-validity rejection.
 
@@ -246,7 +249,7 @@ the brightest star still included for continuity).
 | `throw_factor` | `3.0` | target edge-HFD / focus-HFD ratio for adaptive throw |
 | `min_points` | `5` | valid points required to accept a fit |
 | `max_fit_rms` | tuned | reject fits worse than this |
-| `retry_widen` | `True` | one auto-retry with a wider throw on gate failure |
+| `retry_widen` | `False` | one auto-retry with a wider throw on gate failure |
 
 `focus_metric="fwhm"` + `fit_method="parabola"` + `adaptive=False` +
 `frames_per_point=1` reproduces today's algorithm exactly.

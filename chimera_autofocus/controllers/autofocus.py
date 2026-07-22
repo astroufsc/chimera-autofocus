@@ -325,7 +325,10 @@ class Autofocus(ChimeraObject, IAutofocus):
         "fit_method": "hyperbola",  # "hyperbola" | "vcurve" | "parabola"
         "min_points": 5,  # valid points required to accept a fit
         "max_fit_rms": 3.0,  # reject fits worse than this [px]
-        "retry_widen": True,  # one auto-retry with a wider throw on gate fail
+        # Off by default: the retry swept beyond the commanded range (26000-27000
+        # became 25500-27500 on opd-40, 2026-07-22) and is not clamped to the
+        # focuser limits. Fail the run instead and let the caller pick a range.
+        "retry_widen": False,  # one auto-retry with a wider throw on gate fail
     }
 
     def __init__(self):
