@@ -319,6 +319,12 @@ class Autofocus(ChimeraObject, IAutofocus):
         "min_stars": 3,  # below this a point is invalid
         "ellipticity_max": 0.4,  # shape cut (reject trails/doubles/edge coma)
         "border_reject": 32,  # drop stars this close to the frame edge [px]
+        # Hot pixels and cosmic rays are narrower than any real star, are round,
+        # and pass FLAGS==0. A 60 s HBETA frame gave ~16500 detections of which
+        # ~99.4% were these, at a constant HFD of 0.83 px; some are brighter
+        # than the real stars, so the brightest-N pick returned them and three
+        # positions in a row reported HFD=0.828 (opd-40, 2026-07-22 03:54).
+        "min_star_size": 2.0,  # reject sources smaller than this [px]
         "sigma_clip": 3.0,  # ensemble sigma-clip threshold
         "frames_per_point": 1,  # exposures averaged per focus position
         # fit + gates
@@ -848,6 +854,9 @@ class Autofocus(ChimeraObject, IAutofocus):
 
             m = self._star_metric(s)
             if not np.isfinite(m) or m <= 0:
+                continue
+            # narrower than any real PSF => hot pixel / cosmic ray
+            if m < self["min_star_size"]:
                 continue
             if minmax and (m <= minmax[0] or m >= minmax[1]):
                 continue
