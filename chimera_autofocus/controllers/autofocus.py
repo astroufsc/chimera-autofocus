@@ -11,9 +11,12 @@ from chimera.controllers.imageserver.util import get_image_server
 from chimera.core.chimeraobject import ChimeraObject
 from chimera.core.constants import SYSTEM_CONFIG_DIRECTORY
 from chimera.core.exceptions import ChimeraException, ClassLoaderException
-from chimera.core.lock import lock
 from chimera.interfaces.autofocus import Autofocus as IAutofocus
-from chimera.interfaces.autofocus import FocusNotFoundException, StarNotFoundException
+from chimera.interfaces.autofocus import (
+    AutofocusRunningException,
+    FocusNotFoundException,
+    StarNotFoundException,
+)
 from chimera.interfaces.focuser import InvalidFocusPositionException
 from chimera.util.image import Image, ImageUtil
 from chimera.util.output import green, red
@@ -349,6 +352,10 @@ class Autofocus(ChimeraObject, IAutofocus):
         self._abort = threading.Event()
         self._initial_position = None
 
+        # held for the duration of a run; taken non-blocking so a second
+        # caller is refused instead of queueing up behind the first
+        self._run_lock = threading.Lock()
+
     def get_cam(self):
         return self.get_proxy(self["camera"])
 
@@ -385,8 +392,43 @@ class Autofocus(ChimeraObject, IAutofocus):
     def _metric_name(self):
         return "HFD" if self._use_hfd else "FWHM"
 
-    @lock
+    # NOT @lock'd: @lock would queue a second caller and then let it run,
+    # so concurrent requests ended up driving the focuser one after another.
+    # _run_lock is taken without blocking instead, and a second run is
+    # refused outright (see _run_lock in __init__).
     def focus(
+        self,
+        filter=None,
+        exptime=None,
+        binning=None,
+        window=None,
+        start=2000,
+        end=6000,
+        step=500,
+        minmax=(0, 30),
+        debug=False,
+    ):
+        if not self._run_lock.acquire(blocking=False):
+            raise AutofocusRunningException(
+                "An autofocus run is already in progress; refusing to start a "
+                "second one. Call stop() to cancel the running one first."
+            )
+        try:
+            return self._focus(
+                filter=filter,
+                exptime=exptime,
+                binning=binning,
+                window=window,
+                start=start,
+                end=end,
+                step=step,
+                minmax=minmax,
+                debug=debug,
+            )
+        finally:
+            self._run_lock.release()
+
+    def _focus(
         self,
         filter=None,
         exptime=None,
@@ -553,16 +595,27 @@ class Autofocus(ChimeraObject, IAutofocus):
             # reset debug counter
             self._debug_image = 0
 
-    # not @lock'd on purpose: must run concurrently with the locked focus()
     def stop(self):
         if not self._abort.is_set():
             self.log.info("stop() requested: aborting focus sequence.")
         self._abort.set()
-        # cut a running exposure short so the loop hits its next abort check
+
+        # Cut a running exposure short so the loop reaches its next abort
+        # check. Fire-and-forget: this reaches the camera over a proxy and
+        # callers (the scheduler's abort path, the CLI's Ctrl-C handler) are
+        # aborting other instruments too, so stop() must not block on it.
+        threading.Thread(
+            target=self._abort_exposure, name="autofocus-abort", daemon=True
+        ).start()
+
+    # the scheduler aborts actions via abort(); see IAutofocus.abort
+    abort = stop
+
+    def _abort_exposure(self):
         try:
             self.get_cam().abort_exposure(readout=False)
-        except Exception:
-            pass
+        except Exception as e:
+            self.log.debug(f"Could not abort exposure while stopping: {e}")
 
     def _check_abort(self):
         if self._abort.is_set():
