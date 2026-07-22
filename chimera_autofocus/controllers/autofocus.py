@@ -325,6 +325,12 @@ class Autofocus(ChimeraObject, IAutofocus):
         # than the real stars, so the brightest-N pick returned them and three
         # positions in a row reported HFD=0.828 (opd-40, 2026-07-22 03:54).
         "min_star_size": 2.0,  # reject sources smaller than this [px]
+        # A second artefact population survives the size cut: faint noise clumps
+        # just above the detection threshold, HFD 2-3 px at SNR ~16, versus
+        # SNR ~100-150 for real stars in the same frame. Without this the
+        # brightest-N pick returned them and three positions reported ~2.2 px
+        # (opd-40, 2026-07-22 04:17). Ignored if the core cannot supply SNR_WIN.
+        "min_snr": 30.0,  # reject sources below this SNR_WIN
         "sigma_clip": 3.0,  # ensemble sigma-clip threshold
         "frames_per_point": 1,  # exposures averaged per focus position
         # fit + gates
@@ -850,6 +856,11 @@ class Autofocus(ChimeraObject, IAutofocus):
 
             ell = s.get("ELLIPTICITY")
             if ell is not None and ell > ell_max:
+                continue
+
+            # faint threshold-level noise clump, not a star
+            snr = s.get("SNR_WIN")
+            if snr is not None and snr < self["min_snr"]:
                 continue
 
             m = self._star_metric(s)
