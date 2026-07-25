@@ -33,6 +33,14 @@ Configuration Example
     step: 200
 
 
+Command line
+------------
+
+The plugin installs a ``chimera-autofocus`` CLI (previously part of
+``chimera-focus``)::
+
+    chimera-autofocus --auto --range 1000-6000 --step 500 --exptime 10
+
 
 Contact
 -------
