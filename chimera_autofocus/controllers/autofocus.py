@@ -13,13 +13,20 @@ from chimera.core.constants import SYSTEM_CONFIG_DIRECTORY
 from chimera.core.exceptions import ChimeraException, ClassLoaderException
 from chimera.interfaces.autofocus import Autofocus as IAutofocus
 from chimera.interfaces.autofocus import (
-    AutofocusRunningException,
     FocusNotFoundException,
     StarNotFoundException,
 )
 from chimera.interfaces.focuser import InvalidFocusPositionException
 from chimera.util.image import Image, ImageUtil
 from chimera.util.output import green, red
+
+try:
+    from chimera.interfaces.autofocus import AutofocusRunningException
+except ImportError:  # cores without the concurrency-guard exception
+
+    class AutofocusRunningException(ChimeraException):
+        pass
+
 
 try:
     from chimera.util.sexcatalog import WrongSExtractorfileError
