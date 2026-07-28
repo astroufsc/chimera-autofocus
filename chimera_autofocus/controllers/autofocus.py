@@ -95,12 +95,18 @@ class FocusResult:
         self.sigma = None  # np.array of per-point uncertainty
         self.nstars = None  # np.array of star count per point
 
+        # points dropped as outliers before the accepted fit (for plotting)
+        self.rejected_position = None
+        self.rejected_metric = None
+
         # model (dense, for plotting) and result
         self.model_x = None
         self.model_y = None
+        self.model_at = None  # model evaluated at the sampled positions
         self.best_position = float("nan")
         self.best_metric = float("nan")
-        self.rms = float("inf")
+        self.rms = float("inf")  # unweighted, for reporting
+        self.wrms = float("inf")  # sigma-weighted, what the RMS gate tests
         self.params = {}
 
         # gate verdict
@@ -129,6 +135,16 @@ class FocusResult:
             )
         else:
             plt.plot(self.position, self.metric, "ro", label="data")
+
+        if self.rejected_position is not None:
+            plt.plot(
+                self.rejected_position,
+                self.rejected_metric,
+                "x",
+                color="0.4",
+                markersize=9,
+                label="rejected outlier",
+            )
 
         if self.model_x is not None:
             plt.plot(self.model_x, self.model_y, "b--", label=f"fit ({self.method})")
@@ -161,8 +177,14 @@ class FocusResult:
                 f"(metric {self.best_metric:.3f})",
                 file=log,
             )
-            print(f"# fit RMS: {self.rms:.4f}", file=log)
+            print(f"# fit RMS: {self.rms:.4f} (weighted {self.wrms:.4f})", file=log)
             print(f"# gate: {'OK' if self.ok else 'REJECTED'} ({self.reason})", file=log)
+            if self.rejected_position is not None:
+                dropped = ", ".join(
+                    f"{p:.0f} ({m:.2f})"
+                    for p, m in zip(self.rejected_position, self.rejected_metric)
+                )
+                print(f"# rejected outliers: {dropped}", file=log)
             if self.minmax:
                 print(f"# minmax filtering: {self.minmax}", file=log)
             if self.temperature is not None:
@@ -198,7 +220,8 @@ def fit_parabola(x, y, sigma):
     res.best_metric = float(np.polyval([a, b, c], res.best_position))
     res.model_x = _dense_grid(x)
     res.model_y = np.polyval([a, b, c], res.model_x)
-    res.rms = float(np.sqrt(np.mean((np.polyval([a, b, c], x) - y) ** 2)))
+    res.model_at = np.polyval([a, b, c], x)
+    res.rms = float(np.sqrt(np.mean((res.model_at - y) ** 2)))
     return res
 
 
@@ -225,8 +248,8 @@ def fit_hyperbola(x, y, sigma):
     res.model_x = _dense_grid(x)
     model_y2 = np.polyval([p, q, r], res.model_x)
     res.model_y = np.sqrt(np.clip(model_y2, 0, None))
-    fit_y = np.sqrt(np.clip(np.polyval([p, q, r], x), 0, None))
-    res.rms = float(np.sqrt(np.mean((fit_y - y) ** 2)))
+    res.model_at = np.sqrt(np.clip(np.polyval([p, q, r], x), 0, None))
+    res.rms = float(np.sqrt(np.mean((res.model_at - y) ** 2)))
     return res
 
 
@@ -277,8 +300,8 @@ def fit_vcurve(x, y, sigma):
     res.model_y = np.where(
         res.model_x <= xstar, m1 * res.model_x + b1, m2 * res.model_x + b2
     )
-    model_at = np.where(x <= xstar, m1 * x + b1, m2 * x + b2)
-    res.rms = float(np.sqrt(np.mean((model_at - y) ** 2)))
+    res.model_at = np.where(x <= xstar, m1 * x + b1, m2 * x + b2)
+    res.rms = float(np.sqrt(np.mean((res.model_at - y) ** 2)))
     return res
 
 
@@ -343,7 +366,20 @@ class Autofocus(ChimeraObject, IAutofocus):
         # fit + gates
         "fit_method": "hyperbola",  # "hyperbola" | "vcurve" | "parabola"
         "min_points": 5,  # valid points required to accept a fit
-        "max_fit_rms": 3.0,  # reject fits worse than this [px]
+        # The RMS gate is sigma-WEIGHTED (identical to plain RMS when the
+        # per-point uncertainties are uniform): a point the sweep itself
+        # measured as uncertain cannot fail an otherwise consistent fit.
+        "max_fit_rms": 3.0,  # reject fits worse than this [px, weighted]
+        # A point sitting this many of its own sigma from the curve fails
+        # the fit ("confident outlier"): the weighted fit chases it, so it
+        # drags the vertex without moving the RMS much. One seeing burst
+        # like this failed an otherwise clean 9-point V on opd-40 2026-07-28
+        # (lna40 issue 49).
+        "outlier_min_sigma": 5.0,
+        # ...and up to this many such points are then dropped by
+        # leave-one-out refits before giving up (0 disables). Every refit
+        # passes the full gate set and min_points bounds the surviving set.
+        "max_outlier_points": 1,
         # Off by default: the retry swept beyond the commanded range (26000-27000
         # became 25500-27500 on opd-40, 2026-07-22) and is not clamped to the
         # focuser limits. Fail the run instead and let the caller pick a range.
@@ -727,14 +763,95 @@ class Autofocus(ChimeraObject, IAutofocus):
 
     def _run_fit(self, position, metric, sigma, nstars, minmax=None, temperature=None):
         fitter = _FITTERS.get(self["fit_method"], fit_hyperbola)
+        fit = self._gated_fit(fitter, position, metric, sigma, nstars)
+
+        # One transient - a seeing burst, a passing wisp - should not fail a
+        # sweep whose other points draw a clean curve: on opd-40 2026-07-28
+        # eight of nine points formed a textbook V and one spike at 25900
+        # (HFD 20.1 between neighbours at 14.0/15.0) pushed the fit RMS to
+        # 5.74 and the whole run was rejected.
+        #
+        # The outlier is found by leave-one-out, not by its own residual: the
+        # weighted fit is PULLED toward a confident outlier (that spike had
+        # the tightest sigma of the sweep, so the curve bent up to meet it
+        # and the blame landed on an innocent endpoint). Refit without each
+        # point in turn and drop the one whose removal actually fixes the
+        # fit - and only if the removed point then sits outlier_min_sigma
+        # from the refit model, so a night that is bad everywhere still
+        # fails, which is what the gates are for.
+        dropped_p, dropped_m = [], []
+        while not fit.ok and (
+            len(dropped_p) < int(self["max_outlier_points"])
+            and len(position) - 1 >= self["min_points"]
+        ):
+            best = None
+            for i in range(len(position)):
+                keep = np.arange(len(position)) != i
+                candidate = self._gated_fit(
+                    fitter, position[keep], metric[keep], sigma[keep], nstars[keep]
+                )
+                if not candidate.ok:
+                    continue
+                # how far the removed point sits from the model that the
+                # others agree on (model interpolated on the dense grid)
+                model_there = float(
+                    np.interp(position[i], candidate.model_x, candidate.model_y)
+                )
+                z = abs(model_there - metric[i]) / max(float(sigma[i]), 1e-3)
+                if z < float(self["outlier_min_sigma"]):
+                    continue
+                if best is None or candidate.wrms < best[1].wrms:
+                    best = (i, candidate, z)
+            if best is None:
+                break
+            worst, refit, z = best
+            dropped_p.append(float(position[worst]))
+            dropped_m.append(float(metric[worst]))
+            self.log.warning(
+                f"Fit failed ({fit.reason}); dropping outlier at "
+                f"{position[worst]:.0f} ({self._metric_name} "
+                f"{metric[worst]:.2f}, {z:.1f} sigma from the refit model) "
+                f"and keeping the refit."
+            )
+            keep = np.arange(len(position)) != worst
+            position, metric, sigma, nstars = (
+                position[keep],
+                metric[keep],
+                sigma[keep],
+                nstars[keep],
+            )
+            fit = refit
+
+        if dropped_p:
+            fit.rejected_position = np.array(dropped_p)
+            fit.rejected_metric = np.array(dropped_m)
+            fit.params["rejected_outliers"] = dropped_p
+
+        fit.minmax = minmax
+        fit.temperature = temperature
+        return fit
+
+    def _gated_fit(self, fitter, position, metric, sigma, nstars):
         fit = fitter(position, metric, sigma)
 
         fit.position = position
         fit.metric = metric
         fit.sigma = sigma
         fit.nstars = nstars
-        fit.minmax = minmax
-        fit.temperature = temperature
+
+        # The RMS gate judges the fit the way the fit was made: weighted by
+        # the per-point uncertainty the sweep measured. With uniform sigmas
+        # this is identical to the plain RMS; with mixed sigmas an unweighted
+        # gate contradicts the fit - on opd-40 2026-07-28 the fit correctly
+        # ignored two low-confidence wing points (sigma 2.5/3.7 px) and the
+        # unweighted gate then failed the run because of them (RMS 5.74
+        # against a weighted 0.69).
+        z = None
+        if fit.model_at is not None:
+            residual = fit.model_at - metric
+            weight = 1.0 / np.clip(sigma, 1e-3, None) ** 2
+            fit.wrms = float(np.sqrt(np.sum(weight * residual**2) / np.sum(weight)))
+            z = np.abs(residual) / np.clip(sigma, 1e-3, None)
 
         # common quality gates, applied uniformly to every fit method
         lo, hi = float(np.min(position)), float(np.max(position))
@@ -748,10 +865,22 @@ class Autofocus(ChimeraObject, IAutofocus):
                 f"best focus {fit.best_position:.0f} outside sampled range "
                 f"[{lo:.0f}, {hi:.0f}] (extrapolation)",
             )
-        elif fit.rms > self["max_fit_rms"]:
+        elif fit.wrms > self["max_fit_rms"]:
             fit.ok, fit.reason = (
                 False,
-                f"fit RMS {fit.rms:.2f} > max_fit_rms {self['max_fit_rms']}",
+                f"weighted fit RMS {fit.wrms:.2f} > max_fit_rms "
+                f"{self['max_fit_rms']}",
+            )
+        elif z is not None and float(np.max(z)) >= float(self["outlier_min_sigma"]):
+            # a point the measurement itself calls precise, sitting far from
+            # the curve: the weighted fit chases it (small sigma is large
+            # weight), so it can drag the vertex without moving the RMS much
+            worst = int(np.argmax(z))
+            fit.ok, fit.reason = (
+                False,
+                f"point {position[worst]:.0f} is {z[worst]:.1f} sigma from "
+                f"the curve (>= outlier_min_sigma "
+                f"{self['outlier_min_sigma']})",
             )
         else:
             fit.ok, fit.reason = True, "ok"
