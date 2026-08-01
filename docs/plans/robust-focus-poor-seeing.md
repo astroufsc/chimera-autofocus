@@ -225,6 +225,44 @@ is not clamped to the focuser limits.
 Replace the `abs(FWHM - 4.18) <= 0.02` magic-number hack with proper
 `FLAGS`/S-N/HFD-validity rejection.
 
+### 3.6a Why the gates are shaped this way
+
+Measured on opd-40 during commissioning; the numbers are why the defaults
+sit where they do.
+
+**Detection artefacts, two populations.** A 60 s HBETA frame yielded ~16500
+detections of which ~99.4% were hot pixels and cosmic rays: narrower than any
+real star, round, `FLAGS == 0`, at a constant HFD of 0.83 px. Some were
+brighter than the real stars, so a brightest-N pick returned them and three
+sweep positions in a row reported HFD 0.828 (2026-07-22 03:54). A second
+population survives the size cut — faint noise clumps just above threshold,
+HFD 2-3 px at SNR ~16 against SNR ~100-150 for real stars in the same frame;
+without an SNR floor three positions reported ~2.2 px (2026-07-22 04:17).
+Hence `min_hfd`, `border_reject` and `min_snr`, the last ignored when the
+core cannot supply `SNR_WIN`.
+
+**The RMS gate is sigma-weighted** so it judges the fit the way the fit was
+made. With uniform sigmas it equals the plain RMS; with mixed sigmas an
+unweighted gate contradicts the fit. On 2026-07-28 the fit correctly
+down-weighted two low-confidence wing points (sigma 2.5/3.7 px) and an
+unweighted gate then failed the run on account of them — RMS 5.74 against a
+weighted 0.69.
+
+**Outliers are found by leave-one-out, not by their own residual.** A
+weighted fit is *pulled toward* a confident outlier: on 2026-07-28 eight of
+nine points formed a textbook V and one spike at 25900 (HFD 20.1 between
+neighbours at 14.0/15.0) had the tightest sigma of the sweep, so the curve
+bent up to meet it and the largest residual landed on an innocent endpoint.
+Refitting without each point in turn and dropping the one whose removal
+actually fixes the fit finds the real culprit. The dropped point must then
+sit `outlier_min_sigma` from the refit model, so a night that is bad
+everywhere still fails — which is what the gates are for.
+
+A known limit of that budget: `max_outlier_points` defaults to 1, so a sweep
+with *two* bad points fails even though either alone would be recovered. Seen
+2026-08-01, where a 3-star point at sigma 0.021 outweighed the 15-star points
+and displaced its neighbour.
+
 ### 3.7 Richer return value and logging
 
 Return the fit quality alongside the position so callers (robobs, supervisor) can

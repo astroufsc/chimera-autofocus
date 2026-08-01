@@ -196,12 +196,8 @@ class FocusResult:
                 print(f"{self.position[i]} {self.metric[i]:.4f} {sig:.4f} {n}", file=log)
 
 
-#
-# Fitters. Each takes (x, y, sigma) and returns a partially-filled FocusResult
-# with best_position, best_metric, model curve, rms and a shape-validity flag in
-# params["valid_shape"]. Common gates (range, rms, point count) are applied by
-# the controller so every method is held to the same bar.
-#
+# Fitters: (x, y, sigma) -> a partially-filled FocusResult. The controller
+# applies the common gates, so every method is held to the same bar.
 
 
 def _dense_grid(x):
@@ -349,17 +345,11 @@ class Autofocus(ChimeraObject, IAutofocus):
         "min_stars": 3,  # below this a point is invalid
         "ellipticity_max": 0.4,  # shape cut (reject trails/doubles/edge coma)
         "border_reject": 32,  # drop stars this close to the frame edge [px]
-        # Hot pixels and cosmic rays are narrower than any real star, are round,
-        # and pass FLAGS==0. A 60 s HBETA frame gave ~16500 detections of which
-        # ~99.4% were these, at a constant HFD of 0.83 px; some are brighter
-        # than the real stars, so the brightest-N pick returned them and three
-        # positions in a row reported HFD=0.828 (opd-40, 2026-07-22 03:54).
+        # Hot pixels and cosmic rays: narrower than any real star, round, and
+        # FLAGS==0, so only a size cut removes them (docs/plans 3.6a).
         "min_star_size": 2.0,  # reject sources smaller than this [px]
-        # A second artefact population survives the size cut: faint noise clumps
-        # just above the detection threshold, HFD 2-3 px at SNR ~16, versus
-        # SNR ~100-150 for real stars in the same frame. Without this the
-        # brightest-N pick returned them and three positions reported ~2.2 px
-        # (opd-40, 2026-07-22 04:17). Ignored if the core cannot supply SNR_WIN.
+        # Faint noise clumps survive the size cut; only an SNR floor removes
+        # them. Ignored when the core cannot supply SNR_WIN (docs/plans 3.6a).
         "min_snr": 30.0,  # reject sources below this SNR_WIN
         "sigma_clip": 3.0,  # ensemble sigma-clip threshold
         "frames_per_point": 1,  # exposures averaged per focus position
@@ -370,19 +360,16 @@ class Autofocus(ChimeraObject, IAutofocus):
         # per-point uncertainties are uniform): a point the sweep itself
         # measured as uncertain cannot fail an otherwise consistent fit.
         "max_fit_rms": 3.0,  # reject fits worse than this [px, weighted]
-        # A point sitting this many of its own sigma from the curve fails
-        # the fit ("confident outlier"): the weighted fit chases it, so it
-        # drags the vertex without moving the RMS much. One seeing burst
-        # like this failed an otherwise clean 9-point V on opd-40 2026-07-28
-        # (lna40 issue 49).
+        # A "confident outlier" this far from the curve fails the fit: the
+        # weighted fit chases it and drags the vertex (docs/plans 3.6a).
         "outlier_min_sigma": 5.0,
         # ...and up to this many such points are then dropped by
         # leave-one-out refits before giving up (0 disables). Every refit
         # passes the full gate set and min_points bounds the surviving set.
         "max_outlier_points": 1,
-        # Off by default: the retry swept beyond the commanded range (26000-27000
-        # became 25500-27500 on opd-40, 2026-07-22) and is not clamped to the
-        # focuser limits. Fail the run instead and let the caller pick a range.
+        # Off by default: the retry sweeps beyond the commanded range and is
+        # not clamped to the focuser limits. Fail instead; the caller picks
+        # the range.
         "retry_widen": False,  # one auto-retry with a wider throw on gate fail
     }
 
@@ -450,10 +437,9 @@ class Autofocus(ChimeraObject, IAutofocus):
     def _metric_name(self):
         return "HFD" if self._use_hfd else "FWHM"
 
-    # NOT @lock'd: @lock would queue a second caller and then let it run,
-    # so concurrent requests ended up driving the focuser one after another.
-    # _run_lock is taken without blocking instead, and a second run is
-    # refused outright (see _run_lock in __init__).
+    # NOT @lock'd: that would queue a second caller and then run it, driving
+    # the focuser twice. _run_lock is taken non-blocking and a second run is
+    # refused outright.
     def focus(
         self,
         filter=None,
@@ -659,9 +645,8 @@ class Autofocus(ChimeraObject, IAutofocus):
         self._abort.set()
 
         # Cut a running exposure short so the loop reaches its next abort
-        # check. Fire-and-forget: this reaches the camera over a proxy and
-        # callers (the scheduler's abort path, the CLI's Ctrl-C handler) are
-        # aborting other instruments too, so stop() must not block on it.
+        # check. Fire-and-forget: callers abort other instruments too, so
+        # this must not block.
         threading.Thread(
             target=self._abort_exposure, name="autofocus-abort", daemon=True
         ).start()
@@ -765,20 +750,9 @@ class Autofocus(ChimeraObject, IAutofocus):
         fitter = _FITTERS.get(self["fit_method"], fit_hyperbola)
         fit = self._gated_fit(fitter, position, metric, sigma, nstars)
 
-        # One transient - a seeing burst, a passing wisp - should not fail a
-        # sweep whose other points draw a clean curve: on opd-40 2026-07-28
-        # eight of nine points formed a textbook V and one spike at 25900
-        # (HFD 20.1 between neighbours at 14.0/15.0) pushed the fit RMS to
-        # 5.74 and the whole run was rejected.
-        #
-        # The outlier is found by leave-one-out, not by its own residual: the
-        # weighted fit is PULLED toward a confident outlier (that spike had
-        # the tightest sigma of the sweep, so the curve bent up to meet it
-        # and the blame landed on an innocent endpoint). Refit without each
-        # point in turn and drop the one whose removal actually fixes the
-        # fit - and only if the removed point then sits outlier_min_sigma
-        # from the refit model, so a night that is bad everywhere still
-        # fails, which is what the gates are for.
+        # Leave-one-out, not the largest residual: a weighted fit is pulled
+        # TOWARD a confident outlier, so the blame lands elsewhere
+        # (docs/plans 3.6a).
         dropped_p, dropped_m = [], []
         while not fit.ok and (
             len(dropped_p) < int(self["max_outlier_points"])
@@ -839,13 +813,8 @@ class Autofocus(ChimeraObject, IAutofocus):
         fit.sigma = sigma
         fit.nstars = nstars
 
-        # The RMS gate judges the fit the way the fit was made: weighted by
-        # the per-point uncertainty the sweep measured. With uniform sigmas
-        # this is identical to the plain RMS; with mixed sigmas an unweighted
-        # gate contradicts the fit - on opd-40 2026-07-28 the fit correctly
-        # ignored two low-confidence wing points (sigma 2.5/3.7 px) and the
-        # unweighted gate then failed the run because of them (RMS 5.74
-        # against a weighted 0.69).
+        # Weighted, so the gate judges the fit the way the fit was made; an
+        # unweighted gate contradicts it (docs/plans 3.6a).
         z = None
         if fit.model_at is not None:
             residual = fit.model_at - metric
