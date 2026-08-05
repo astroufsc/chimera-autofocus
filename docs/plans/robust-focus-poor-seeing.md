@@ -259,9 +259,22 @@ sit `outlier_min_sigma` from the refit model, so a night that is bad
 everywhere still fails — which is what the gates are for.
 
 A known limit of that budget: `max_outlier_points` defaults to 1, so a sweep
-with *two* bad points fails even though either alone would be recovered. Seen
-2026-08-01, where a 3-star point at sigma 0.021 outweighed the 15-star points
-and displaced its neighbour.
+with *two* bad points fails even though either alone would be recovered.
+
+**The outlier test needs a model-form floor.** The per-point sigma is the
+ensemble MAD — on a dense field ~0.15-0.25 px over 10-15 stars. But a hyperbola
+is only an approximate model of HFD-vs-defocus (the wings are linear cones, not
+a hyperbola), so residuals are dominated by ~1 px of *model-form* error, not
+measurement noise. Dividing ~1 px by ~0.2 px reads as 5-8 sigma at several
+points and rejects a clean sweep: 2026-08-01 19:05 fit at wRMS 1.01 px (a
+textbook V, vertex well inside range) failed with three points >=5 sigma
+(26100/26900/27100 at 6.5/8.2/5.8), none of them actually bad and no single
+one droppable. The `outlier_min_sigma` test therefore runs against
+`sqrt(sigma**2 + model_floor_px**2)`, not sigma alone. At the 0.5 px default
+that run passes (max 3.3 sigma) while the 2026-07-28 spike (HFD 20.1 between
+14.0/15.0, tightest sigma of the sweep) still fails at 7.8 sigma and is dropped
+by leave-one-out. The floor applies to the outlier gate only; the weighted RMS
+gate is unchanged.
 
 ### 3.7 Richer return value and logging
 

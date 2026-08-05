@@ -363,6 +363,13 @@ class Autofocus(ChimeraObject, IAutofocus):
         # A "confident outlier" this far from the curve fails the fit: the
         # weighted fit chases it and drags the vertex (docs/plans 3.6a).
         "outlier_min_sigma": 5.0,
+        # Irreducible model-form error added in quadrature to the per-point
+        # sigma for the outlier test only. A hyperbola is only approximate
+        # (the wings are linear cones), so a dense ensemble's ~0.2 px sigma
+        # makes ~1 px of form error read as many sigma and rejects a clean
+        # sweep. The floor sets the scale a point must beat to be an outlier
+        # (docs/plans 3.6a).
+        "model_floor_px": 0.5,
         # ...and up to this many such points are then dropped by
         # leave-one-out refits before giving up (0 disables). Every refit
         # passes the full gate set and min_points bounds the surviving set.
@@ -771,7 +778,8 @@ class Autofocus(ChimeraObject, IAutofocus):
                 model_there = float(
                     np.interp(position[i], candidate.model_x, candidate.model_y)
                 )
-                z = abs(model_there - metric[i]) / max(float(sigma[i]), 1e-3)
+                seff = np.hypot(max(float(sigma[i]), 1e-3), self["model_floor_px"])
+                z = abs(model_there - metric[i]) / seff
                 if z < float(self["outlier_min_sigma"]):
                     continue
                 if best is None or candidate.wrms < best[1].wrms:
@@ -820,7 +828,10 @@ class Autofocus(ChimeraObject, IAutofocus):
             residual = fit.model_at - metric
             weight = 1.0 / np.clip(sigma, 1e-3, None) ** 2
             fit.wrms = float(np.sqrt(np.sum(weight * residual**2) / np.sum(weight)))
-            z = np.abs(residual) / np.clip(sigma, 1e-3, None)
+            # model-form floor: judge outliers against the total expected
+            # deviation, not the ensemble sigma alone (docs/plans 3.6a)
+            seff = np.hypot(np.clip(sigma, 1e-3, None), self["model_floor_px"])
+            z = np.abs(residual) / seff
 
         # common quality gates, applied uniformly to every fit method
         lo, hi = float(np.min(position)), float(np.max(position))
